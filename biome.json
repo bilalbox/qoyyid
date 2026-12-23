@@ -18,7 +18,6 @@
 			"!!.rev-dep.baseline.json",
 			"!!.rev-dep.duplicates.json",
 			"!!pnpm-lock.yaml",
-			"!!package-lock.json",
 			"!!worker-configuration.d.ts"
 		]
 	},

@@ -1,0 +1,237 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import worker from "../src/index";
+import { sha256Hex } from "../src/r2";
+import type { Env } from "../src/types";
+import {
+	createTestContext,
+	createTestEnv,
+	seedJob,
+	seedSession,
+	seedUser,
+	selectAll,
+} from "./helpers/env";
+import { stubFetch } from "./helpers/fetch";
+import { MISTRAL } from "./helpers/mistral";
+
+const PDF = "%PDF-1.4 test";
+
+function stubSubmission() {
+	let uploads = 0;
+	return stubFetch({
+		[`POST ${MISTRAL}/files`]: () => Response.json({ id: `file-${++uploads}` }),
+		[`POST ${MISTRAL}/batch/jobs`]: () => Response.json({ id: "batch-1" }),
+	});
+}
+
+/** Parses the single-line JSONL batch input from its upload request. */
+async function batchLine(upload: Request | undefined) {
+	const form = (await upload?.formData()) as FormData;
+	expect(form.get("purpose")).toBe("batch");
+	return JSON.parse(await (form.get("file") as File).text());
+}
+
+async function send(env: Env, path: string, init: RequestInit) {
+	const ctx = createTestContext();
+	const res = await worker.fetch(
+		new Request(`http://localhost${path}`, init),
+		env,
+		ctx,
+	);
+	await ctx.flush();
+	return res;
+}
+
+function postPdf(env: Env, headers: HeadersInit) {
+	const body = new FormData();
+	body.append("file", new File([PDF], "lesson.pdf"));
+	return send(env, "/jobs", { method: "POST", headers, body });
+}
+
+function jobs(env: Env) {
+	return selectAll(env, "SELECT * FROM jobs");
+}
+
+async function uploadKeys(env: Env) {
+	const { objects } = await env.BUCKET.list({ prefix: "uploads/" });
+	return objects.map((object) => object.key);
+}
+
+afterEach(() => {
+	vi.unstubAllGlobals();
+	vi.restoreAllMocks();
+});
+
+describe("job routes", () => {
+	it("creates a PDF job, stores the upload and submits an OCR batch", async () => {
+		const env = createTestEnv();
+		await seedUser(env);
+		const auth = await seedSession(env, "user-1");
+		const requests = stubSubmission();
+		const sha256 = await sha256Hex(new TextEncoder().encode(PDF).buffer);
+
+		const res = await postPdf(env, auth);
+
+		expect(res.status).toBe(201);
+		const { job_id } = (await res.json()) as { job_id: string };
+		expect(await jobs(env)).toEqual([
+			expect.objectContaining({
+				id: job_id,
+				user_id: "user-1",
+				sha256,
+				file_key: `uploads/${sha256}.pdf`,
+				status: "batch_submitted",
+				title: "lesson",
+				modality: "pdf",
+				mistral_file_id: "file-1",
+				mistral_batch_job_id: "batch-1",
+			}),
+		]);
+		const stored = await env.BUCKET.get(`uploads/${sha256}.pdf`);
+		expect(await stored?.text()).toBe(PDF);
+
+		expect(requests).toHaveLength(3);
+		const [pdfUpload, batchUpload, batchJob] = requests;
+		const pdfForm = await pdfUpload?.formData();
+		expect(pdfForm?.get("purpose")).toBe("ocr");
+		const line = await batchLine(batchUpload);
+		expect(line.custom_id).toBe(job_id);
+		expect(line.body.document).toEqual({ type: "file", file_id: "file-1" });
+		expect(await batchJob?.json()).toEqual({
+			input_files: ["file-2"],
+			model: "mistral-ocr-latest",
+			endpoint: "/v1/ocr",
+			timeout_hours: 24,
+		});
+	});
+
+	it("marks the job failed when Mistral rejects the submission", async () => {
+		const env = createTestEnv();
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		await seedUser(env);
+		const auth = await seedSession(env, "user-1");
+		stubFetch({
+			[`POST ${MISTRAL}/files`]: () => new Response("nope", { status: 500 }),
+		});
+
+		await postPdf(env, auth);
+
+		expect(await jobs(env)).toEqual([
+			expect.objectContaining({
+				status: "failed",
+				error: "Mistral API POST /files: HTTP 500: nope",
+			}),
+		]);
+	});
+
+	it("deduplicates the same file without resubmitting it", async () => {
+		const env = createTestEnv();
+		await seedUser(env);
+		const auth = await seedSession(env, "user-1");
+		const requests = stubSubmission();
+
+		const first = (await (await postPdf(env, auth)).json()) as object;
+		const res = await postPdf(env, auth);
+
+		expect(res.status).toBe(200);
+		expect(await res.json()).toEqual({
+			...first,
+			status: "batch_submitted",
+			deduplicated: true,
+		});
+		expect(await jobs(env)).toHaveLength(1);
+		expect(requests).toHaveLength(3);
+	});
+
+	it("rejects an upload with 402 when the page quota is used up", async () => {
+		const env = createTestEnv();
+		await seedUser(env, { quota_pages_limit: 5, quota_pages_used: 5 });
+		const auth = await seedSession(env, "user-1");
+		const requests = stubSubmission();
+
+		const res = await postPdf(env, auth);
+
+		expect(res.status).toBe(402);
+		expect(await jobs(env)).toEqual([]);
+		expect(await uploadKeys(env)).toEqual([]);
+		expect(requests).toEqual([]);
+	});
+
+	it("returns 404 for another user's job", async () => {
+		const env = createTestEnv();
+		await seedUser(env);
+		await seedUser(env, { id: "user-2" });
+		await seedJob(env, { status: "done" });
+		await env.BUCKET.put("jobs/job-1/document.json", "{}");
+		const owner = await seedSession(env, "user-1");
+		const other = await seedSession(env, "user-2");
+
+		for (const path of ["/jobs/job-1", "/jobs/job-1/document"]) {
+			expect((await send(env, path, { headers: other })).status).toBe(404);
+			expect((await send(env, path, { headers: owner })).status).toBe(200);
+		}
+		const list = await send(env, "/jobs", { headers: other });
+		expect(await list.json()).toEqual({ jobs: [] });
+	});
+
+	it("refuses to start an audio job before the object is uploaded", async () => {
+		const env = createTestEnv();
+		await seedUser(env);
+		const auth = await seedSession(env, "user-1");
+		await seedJob(env, {
+			modality: "audio",
+			status: "uploading",
+			file_key: "uploads/abc123.mp3",
+			mistral_batch_job_id: null,
+		});
+		const requests = stubSubmission();
+
+		const res = await send(env, "/jobs/job-1/start-audio", {
+			method: "POST",
+			headers: auth,
+		});
+
+		expect(res.status).toBe(409);
+		expect(await jobs(env)).toEqual([
+			expect.objectContaining({
+				status: "uploading",
+				mistral_batch_job_id: null,
+			}),
+		]);
+		expect(requests).toEqual([]);
+	});
+
+	it("starts an uploaded audio job with a presigned file URL", async () => {
+		const env = createTestEnv();
+		await seedUser(env);
+		const auth = await seedSession(env, "user-1");
+		await seedJob(env, {
+			modality: "audio",
+			status: "uploading",
+			file_key: "uploads/abc123.mp3",
+			mistral_batch_job_id: null,
+		});
+		await env.BUCKET.put("uploads/abc123.mp3", "audio");
+		const requests = stubSubmission();
+
+		await send(env, "/jobs/job-1/start-audio", {
+			method: "POST",
+			headers: auth,
+		});
+
+		expect(await jobs(env)).toEqual([
+			expect.objectContaining({
+				status: "batch_submitted",
+				mistral_batch_job_id: "batch-1",
+			}),
+		]);
+		const [batchUpload, batchJob] = requests;
+		const line = await batchLine(batchUpload);
+		expect(line.custom_id).toBe("job-1");
+		expect(new URL(line.body.file_url).pathname).toContain(
+			"uploads/abc123.mp3",
+		);
+		expect(await batchJob?.json()).toEqual(
+			expect.objectContaining({ endpoint: "/v1/audio/transcriptions" }),
+		);
+	});
+});

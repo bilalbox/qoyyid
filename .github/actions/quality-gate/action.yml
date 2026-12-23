@@ -1,10 +1,13 @@
 name: Quality gate
-description: Biome, rev-dep, complexity ratchet, typecheck, and tests
+description: Biome, rev-dep, complexity ratchet, typecheck, tests, and build
 runs:
   using: composite
   steps:
     - name: Gate
       run: pnpm gate
+      shell: bash
+    - name: Build
+      run: pnpm build
       shell: bash
     - name: Ratchet contract tests
       run: pnpm test:ratchets

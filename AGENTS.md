@@ -9,7 +9,7 @@ Do not declare completion with only piecemeal checks (`biome`, bare `tsc --noEmi
 1. `biome check` (format + lint)
 2. `lint:graph` (`rev-dep` — cycles, orphans, unused exports/deps, duplicates)
 3. `lint:complexity` (Biome cognitive-complexity shrink-only ratchet)
-4. `typecheck` (`tsc -b`)
+4. `typecheck` (`tsc -b`, then `svelte-check` for `.svelte` files)
 
 `pnpm gate` = `pnpm gate:fast && pnpm test` (CI and pre-push).
 

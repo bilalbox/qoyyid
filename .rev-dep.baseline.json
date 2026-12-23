@@ -126,10 +126,6 @@
       ],
       "unused-node-modules": [
         {
-          "module": "svelte-check",
-          "packageJson": "package.json"
-        },
-        {
           "module": "typescript",
           "packageJson": "package.json"
         }
