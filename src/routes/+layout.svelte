@@ -1,7 +1,10 @@
 <script lang="ts">
 import "../app.css";
 import { onMount } from "svelte";
-import { enableJobNotifications } from "#lib/notifications";
+import {
+	disableJobNotifications,
+	enableJobNotifications,
+} from "#lib/notifications";
 import { page } from "$app/state";
 import type { LayoutProps } from "./$types";
 
@@ -12,6 +15,8 @@ onMount(() => {
 });
 
 async function signOut() {
+	// Needs the session, so it runs before logout ends it.
+	await disableJobNotifications();
 	await fetch("/auth/logout", { method: "POST" });
 	window.location.href = "/login";
 }

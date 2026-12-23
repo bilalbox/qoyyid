@@ -1,4 +1,4 @@
-import { Hono } from "hono";
+import { type Context, Hono } from "hono";
 import { getCookie } from "hono/cookie";
 import { createMiddleware } from "hono/factory";
 import { admin } from "./admin";
@@ -25,14 +25,29 @@ type Variables = { user: User; session: Session };
 // matching the pattern used by /home/bilal/mycode/parse.
 const app = new Hono<{ Bindings: Env; Variables: Variables }>();
 
+// A browser navigation should land on a page, not on a JSON error body.
+function isPageLoad(c: Context): boolean {
+	return (
+		c.req.method === "GET" &&
+		!c.req.path.startsWith("/admin/api/") &&
+		(c.req.header("accept") ?? "").includes("text/html")
+	);
+}
+
+function unauthorized(c: Context): Response {
+	return isPageLoad(c)
+		? c.redirect("/login")
+		: json({ error: "unauthorized" }, 401);
+}
+
 const requireAuth = createMiddleware<{ Bindings: Env; Variables: Variables }>(
 	async (c, next) => {
 		const sessionId =
 			getCookie(c, "SESSION_ID") ||
 			c.req.header("Authorization")?.replace(/^Bearer\s+/i, "");
-		if (!sessionId) return json({ error: "unauthorized" }, 401);
+		if (!sessionId) return unauthorized(c);
 		const result = await validateSessionToken(c.env.DB, sessionId);
-		if (!result) return json({ error: "unauthorized" }, 401);
+		if (!result) return unauthorized(c);
 		c.set("user", result.user);
 		c.set("session", result.session);
 		return next();
@@ -42,7 +57,11 @@ const requireAuth = createMiddleware<{ Bindings: Env; Variables: Variables }>(
 const requireAdmin = createMiddleware<{ Bindings: Env; Variables: Variables }>(
 	async (c, next) => {
 		const user = c.get("user");
-		if (!user?.is_admin) return json({ error: "forbidden" }, 403);
+		if (!user?.is_admin) {
+			return isPageLoad(c)
+				? c.redirect("/")
+				: json({ error: "forbidden" }, 403);
+		}
 		return next();
 	},
 );
@@ -126,8 +145,7 @@ app.get("/jobs", (c) => handleListJobs(c.env, c.get("user")));
 // job data asks for JSON. Without this check every navigation here got the
 // raw JSON response instead of the HTML job page.
 app.get("/jobs/:id", (c) => {
-	if ((c.req.header("accept") ?? "").includes("text/html"))
-		return c.env.ASSETS.fetch(c.req.raw);
+	if (isPageLoad(c)) return c.env.ASSETS.fetch(c.req.raw);
 	return handleGetJob(c.env, c.get("user"), c.req.param("id"));
 });
 app.get("/jobs/:id/docx", (c) =>

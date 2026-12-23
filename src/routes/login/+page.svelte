@@ -61,6 +61,11 @@ async function signIn() {
         مطلوب دعوة لإنشاء حساب. اطلب من مسؤول إضافة بريدك الإلكتروني.
       </p>
     {/if}
+    {#if error === "email_unverified"}
+      <p class="mt-6 text-sm text-error-400">
+        بريدك الإلكتروني غير موثّق لدى جوجل. وثّقه ثم حاول مرة أخرى.
+      </p>
+    {/if}
     {#if error === "turnstile_required"}
       <p class="mt-6 text-sm text-error-400">يرجى إكمال التحدي قبل تسجيل الدخول.</p>
     {/if}

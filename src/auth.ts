@@ -123,36 +123,45 @@ auth.get("/auth/google/callback", async (c) => {
 				headers: { Authorization: `Bearer ${tokens.accessToken()}` },
 			},
 		);
+		if (!response.ok) {
+			throw new Error(`userinfo request: HTTP ${response.status}`);
+		}
 		const googleUser = (await response.json()) as {
 			sub: string;
 			email: string;
+			email_verified?: boolean | string;
 		};
+		// Admin rights and invites are granted by address, so it must be proven.
+		if (String(googleUser.email_verified) !== "true") {
+			return c.redirect("/login?error=email_unverified");
+		}
+		const email = googleUser.email.trim().toLowerCase();
 
 		let user = await getUserByGoogleId(c.env.DB, googleUser.sub);
-		const isAdmin = isAdminEmail(c.env.ADMIN_EMAILS, googleUser.email);
+		const isAdmin = isAdminEmail(c.env.ADMIN_EMAILS, email);
 
 		if (!user) {
 			// ADMIN_EMAILS membership satisfies the invite requirement — solves the
 			// chicken-and-egg bootstrap problem for the first production admin.
 			if (!isAdmin) {
 				const invite = await c.env.DB.prepare(
-					"SELECT email FROM invites WHERE email = ? AND used_at IS NULL",
+					"SELECT email FROM invites WHERE lower(email) = ? AND used_at IS NULL",
 				)
-					.bind(googleUser.email)
+					.bind(email)
 					.first();
 				if (!invite) {
 					return c.redirect("/login?error=invite_required");
 				}
 			}
 
-			user = await createUser(c.env.DB, googleUser.sub, googleUser.email, {
+			user = await createUser(c.env.DB, googleUser.sub, email, {
 				isAdmin,
 			});
 
 			await c.env.DB.prepare(
-				"UPDATE invites SET used_at = CURRENT_TIMESTAMP, used_by = ? WHERE email = ?",
+				"UPDATE invites SET used_at = CURRENT_TIMESTAMP, used_by = ? WHERE lower(email) = ?",
 			)
-				.bind(user.id, googleUser.email)
+				.bind(user.id, email)
 				.run();
 		} else if (isAdmin && !user.is_admin) {
 			// Covers promoting a user added to ADMIN_EMAILS after their account already existed.

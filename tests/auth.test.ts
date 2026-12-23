@@ -1,15 +1,24 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
 import type { Env } from "../src/types";
-import { createTestEnv, selectAll } from "./helpers/env";
+import { createTestEnv, seedUser, selectAll } from "./helpers/env";
 import { stubFetch } from "./helpers/fetch";
 
-function stubGoogle(email: string) {
+function stubGoogle(
+	email: string,
+	{
+		verified = true,
+		status = 200,
+	}: { verified?: unknown; status?: number } = {},
+) {
 	return stubFetch({
 		"POST https://oauth2.googleapis.com/token": () =>
 			Response.json({ access_token: "access-1", token_type: "Bearer" }),
 		"GET https://openidconnect.googleapis.com/v1/userinfo": () =>
-			Response.json({ sub: "google-sub-1", email }),
+			Response.json(
+				{ sub: "google-sub-1", email, email_verified: verified },
+				{ status },
+			),
 	});
 }
 
@@ -42,6 +51,7 @@ async function accounts(env: Env) {
 
 afterEach(() => {
 	vi.unstubAllGlobals();
+	vi.restoreAllMocks();
 });
 
 describe("GET /auth/google/callback", () => {
@@ -100,16 +110,75 @@ describe("GET /auth/google/callback", () => {
 		);
 	});
 
-	it("does not match an invite whose email differs only in case", async () => {
+	it.each([
+		["Google's address is mixed-case", "new@example.com", "New@Example.com"],
+		["a stored invite is mixed-case", "New@Example.com", "new@example.com"],
+	])("matches an invite when %s", async (_name, invited, signingIn) => {
 		const env = createTestEnv();
-		await invite(env, "new@example.com");
-		stubGoogle("New@Example.com");
+		await invite(env, invited);
+		stubGoogle(signingIn);
 
 		const res = await callback(env);
 
-		// Known issue: invites are stored lowercased (POST /admin/api/invites) but
-		// the callback compares Google's email as-is, so this invitee is refused.
-		expect(res.headers.get("Location")).toBe("/login?error=invite_required");
+		expect(res.headers.get("Location")).toBe("/");
+		expect(await selectAll(env, "SELECT email FROM users")).toEqual([
+			{ email: "new@example.com" },
+		]);
+		expect(
+			await selectAll(env, "SELECT used_at IS NOT NULL AS used FROM invites"),
+		).toEqual([{ used: 1 }]);
+	});
+
+	it.each([
+		["false", false],
+		['"false"', "false"],
+		["missing", null],
+	])(
+		"refuses an admin address when email_verified is %s",
+		async (_n, value) => {
+			const env = createTestEnv();
+			stubGoogle("admin@example.com", { verified: value });
+
+			const res = await callback(env);
+
+			expect(res.headers.get("Location")).toBe("/login?error=email_unverified");
+			expect(res.headers.get("Set-Cookie")).toBeNull();
+			expect(await accounts(env)).toEqual({ users: [], sessions: [] });
+		},
+	);
+
+	it('accepts email_verified as the string "true"', async () => {
+		const env = createTestEnv();
+		stubGoogle("admin@example.com", { verified: "true" });
+
+		const res = await callback(env);
+
+		expect(res.headers.get("Location")).toBe("/");
+		expect(await selectAll(env, "SELECT is_admin FROM users")).toEqual([
+			{ is_admin: 1 },
+		]);
+	});
+
+	it("gives an existing user no session when unverified", async () => {
+		const env = createTestEnv();
+		await seedUser(env, { google_id: "google-sub-1" });
+		stubGoogle("user-1@example.com", { verified: false });
+
+		const res = await callback(env);
+
+		expect(res.headers.get("Location")).toBe("/login?error=email_unverified");
+		expect(await selectAll(env, "SELECT id FROM sessions")).toEqual([]);
+	});
+
+	it("returns 400 when the userinfo request fails", async () => {
+		const env = createTestEnv();
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		stubGoogle("admin@example.com", { status: 500 });
+
+		const res = await callback(env);
+
+		expect(res.status).toBe(400);
+		expect(await res.json()).toEqual({ error: "oauth failed" });
 		expect(await accounts(env)).toEqual({ users: [], sessions: [] });
 	});
 
