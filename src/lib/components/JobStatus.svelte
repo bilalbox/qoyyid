@@ -1,21 +1,19 @@
 <script lang="ts">
 import type { Job } from "#lib/api";
 
-let { job, hint = false }: { job: Job; hint?: boolean } = $props();
+let { job, hint = false }: { job: Pick<Job, "status">; hint?: boolean } =
+	$props();
 
-const label = $derived.by(() => {
-	if (job.status === "done") return "مكتمل";
-	if (job.status === "failed") return "فشل";
-	if (job.status === "uploaded") return "مرفوع";
-	if (
-		job.status === "batch_submitted" ||
-		job.status === "batch_running" ||
-		job.status === "mapping"
-	) {
-		return "قيد المعالجة";
-	}
-	return job.status;
-});
+// Every other status, including one added later, is some stage of processing.
+const labels: Record<string, string> = {
+	uploading: "جارٍ الرفع",
+	uploaded: "مرفوع",
+	file_uploaded: "مرفوع",
+	done: "مكتمل",
+	failed: "فشل",
+};
+
+const label = $derived(labels[job.status] ?? "قيد المعالجة");
 </script>
 
 {#if job.status === "done"}

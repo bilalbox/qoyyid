@@ -1,4 +1,4 @@
-import { apiFetch } from "./api";
+import { apiFetch, throwOnError } from "./api";
 
 export interface AdminUser {
 	id: string;
@@ -33,23 +33,14 @@ export interface AdminJob {
 	};
 }
 
-async function unwrap<T>(res: Response, action: string): Promise<T> {
-	if (!res.ok) {
-		const body = await res
-			.json()
-			.catch(() => ({ error: `HTTP ${res.status}` }));
-		throw new Error(
-			(body as { error?: string }).error ??
-				`failed to ${action}: ${res.status}`,
-		);
-	}
+async function unwrap<T>(res: Response): Promise<T> {
+	await throwOnError(res);
 	return res.json() as Promise<T>;
 }
 
 export async function listUsers(): Promise<AdminUser[]> {
 	const { users } = await unwrap<{ users: AdminUser[] }>(
 		await apiFetch("/admin/api/users"),
-		"list users",
 	);
 	return users;
 }
@@ -64,14 +55,12 @@ export async function setUserQuota(
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify(quota),
 		}),
-		"update quota",
 	);
 }
 
 export async function listInvites(): Promise<AdminInvite[]> {
 	const { invites } = await unwrap<{ invites: AdminInvite[] }>(
 		await apiFetch("/admin/api/invites"),
-		"list invites",
 	);
 	return invites;
 }
@@ -83,14 +72,12 @@ export async function createInvite(email: string): Promise<void> {
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify({ email }),
 		}),
-		"create invite",
 	);
 }
 
 export async function listAdminJobs(): Promise<AdminJob[]> {
 	const { jobs } = await unwrap<{ jobs: AdminJob[] }>(
 		await apiFetch("/admin/api/jobs"),
-		"list jobs",
 	);
 	return jobs;
 }
@@ -100,13 +87,11 @@ export async function reproduceDocument(id: string): Promise<void> {
 		await apiFetch(`/admin/api/jobs/${id}/reproduce-document`, {
 			method: "POST",
 		}),
-		"reproduce document",
 	);
 }
 
 export async function reproduceDocx(id: string): Promise<void> {
 	await unwrap(
 		await apiFetch(`/admin/api/jobs/${id}/reproduce-docx`, { method: "POST" }),
-		"reproduce docx",
 	);
 }

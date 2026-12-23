@@ -225,10 +225,10 @@ export async function finalizeJob(
 		]);
 
 		await notifyUser(env, row.user_id, {
-			title: "Document ready",
+			title: "المستند جاهز",
 			body: row.title
-				? `"${row.title}" finished processing.`
-				: "Your document finished processing.",
+				? `اكتملت معالجة «${row.title}».`
+				: "اكتملت معالجة مستندك.",
 			data: { jobId },
 		});
 	} catch (e) {
@@ -250,10 +250,10 @@ export async function markJobFailed(
 
 	if (row) {
 		await notifyUser(env, row.user_id, {
-			title: "Document processing failed",
+			title: "تعذّرت معالجة المستند",
 			body: row.title
-				? `"${row.title}" failed to process.`
-				: "A document failed to process.",
+				? `تعذّرت معالجة «${row.title}».`
+				: "تعذّرت معالجة أحد مستنداتك.",
 			data: { jobId },
 		});
 	}

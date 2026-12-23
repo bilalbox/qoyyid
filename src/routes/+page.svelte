@@ -1,6 +1,8 @@
 <script lang="ts">
 import { isTerminal, uploadJob } from "#lib/api";
 import JobStatus from "#lib/components/JobStatus.svelte";
+import { resolveUploadType } from "#lib/file-type";
+import { updatedAgo } from "#lib/time";
 import { invalidateAll } from "$app/navigation";
 import type { PageProps } from "./$types";
 
@@ -10,7 +12,8 @@ let jobs = $derived(data.jobs);
 let uploading = $state(false);
 let uploadError = $state<string | null>(null);
 let fileInput: HTMLInputElement | undefined = $state();
-let fileName = $state<string | null>(null);
+let selectedFile = $state<File | null>(null);
+let dragging = $state(false);
 
 $effect(() => {
 	const pending = jobs.filter((j) => !isTerminal(j.status));
@@ -25,7 +28,7 @@ $effect(() => {
 
 async function onUpload(e: SubmitEvent) {
 	e.preventDefault();
-	const file = fileInput?.files?.[0];
+	const file = selectedFile;
 	if (!file) return;
 	uploading = true;
 	uploadError = null;
@@ -33,7 +36,7 @@ async function onUpload(e: SubmitEvent) {
 		await uploadJob(file);
 		await invalidateAll();
 		if (fileInput) fileInput.value = "";
-		fileName = null;
+		selectedFile = null;
 	} catch (err) {
 		uploadError = err instanceof Error ? err.message : String(err);
 	} finally {
@@ -41,30 +44,63 @@ async function onUpload(e: SubmitEvent) {
 	}
 }
 
-function onFileChange() {
-	fileName = fileInput?.files?.[0]?.name ?? null;
+function selectFile(file: File | undefined) {
+	uploadError = null;
+	if (file && !resolveUploadType(file)) {
+		uploadError = `نوع الملف غير مدعوم: ${file.name}`;
+		if (fileInput) fileInput.value = "";
+		selectedFile = null;
+		return;
+	}
+	selectedFile = file ?? null;
 }
 
-const relTime = new Intl.RelativeTimeFormat("ar", { numeric: "auto" });
-function updatedAgo(iso: string): string {
-	const diffMs = new Date(iso).getTime() - Date.now();
-	const mins = Math.round(diffMs / 60000);
-	if (Math.abs(mins) < 60) return relTime.format(mins, "minute");
-	const hours = Math.round(mins / 60);
-	if (Math.abs(hours) < 24) return relTime.format(hours, "hour");
-	return relTime.format(Math.round(hours / 24), "day");
+function onDragOver(e: DragEvent) {
+	if (uploading || !e.dataTransfer?.types.includes("Files")) return;
+	e.preventDefault();
+	dragging = true;
+}
+
+// Also fires when the pointer moves onto a child of the drop zone.
+function onDragLeave(e: DragEvent & { currentTarget: HTMLElement }) {
+	if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+		dragging = false;
+	}
+}
+
+function onDrop(e: DragEvent) {
+	e.preventDefault();
+	dragging = false;
+	const file = e.dataTransfer?.files[0];
+	if (!uploading && file) selectFile(file);
+}
+
+// A file dropped anywhere else would make the browser open it, leaving the app.
+function refuseStrayFile(e: DragEvent) {
+	// The drop zone has already claimed this one.
+	if (e.defaultPrevented || !e.dataTransfer?.types.includes("Files")) return;
+	e.preventDefault();
+	e.dataTransfer.dropEffect = "none";
 }
 </script>
+
+<svelte:window ondragover={refuseStrayFile} ondrop={refuseStrayFile} />
 
 <div class="mx-auto max-w-2xl space-y-12 px-6 py-12">
   <section>
     <h2 class="font-heading text-lg text-surface-200">رفع مخطوطة أو ملف صوتي</h2>
     <form onsubmit={onUpload} class="mt-4">
       <label
-        class="flex cursor-pointer flex-col items-center gap-1 rounded-container border border-dashed border-surface-700 px-6 py-12 text-center transition-colors hover:border-primary-500"
+        class={[
+          "flex cursor-pointer flex-col items-center gap-1 rounded-container border border-dashed px-6 py-12 text-center transition-colors hover:border-primary-500",
+          dragging ? "border-primary-500 bg-surface-900" : "border-surface-700",
+        ]}
+        ondragover={onDragOver}
+        ondragleave={onDragLeave}
+        ondrop={onDrop}
       >
         <span class="text-surface-200">
-          {fileName ?? "أسقط ملف PDF أو ملف صوتي هنا، أو انقر للتصفح"}
+          {selectedFile?.name ?? "أسقط ملف PDF أو ملف صوتي هنا، أو انقر للتصفح"}
         </span>
         <span class="text-sm text-surface-500">
           صفحات PDF الممسوحة ضوئياً أو ملفات صوتية (mp3, wav, m4a, flac, ogg).
@@ -74,15 +110,14 @@ function updatedAgo(iso: string): string {
           accept="application/pdf,audio/mpeg,audio/wav,audio/x-m4a,audio/mp4,audio/flac,audio/ogg,.pdf,.mp3,.wav,.m4a,.flac,.ogg,.oga"
           class="sr-only"
           bind:this={fileInput}
-          onchange={onFileChange}
-          required
+          onchange={() => selectFile(fileInput?.files?.[0])}
         />
       </label>
       <div class="mt-4 flex justify-center">
         <button
           type="submit"
           class="btn-seal"
-          disabled={uploading}
+          disabled={uploading || !selectedFile}
         >
           {uploading ? "جاري الرفع…" : "رفع"}
         </button>

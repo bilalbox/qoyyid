@@ -20,7 +20,7 @@ const messaging = firebase.messaging();
 
 messaging.onBackgroundMessage((payload) => {
 	const { title, body } = payload.notification ?? {};
-	self.registration.showNotification(title ?? "qoyyid", {
+	self.registration.showNotification(title ?? "قيد", {
 		body: body ?? "",
 		icon: "/favicon-32x32.png",
 		data: payload.data,

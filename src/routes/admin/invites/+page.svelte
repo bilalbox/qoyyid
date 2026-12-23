@@ -1,5 +1,6 @@
 <script lang="ts">
 import { type AdminInvite, createInvite } from "#lib/admin-api";
+import { formatDateTime } from "#lib/time";
 import { invalidateAll } from "$app/navigation";
 import type { PageProps } from "./$types";
 
@@ -62,7 +63,7 @@ async function onCreate(e: SubmitEvent) {
       {#each invites as invite (invite.email)}
         <tr>
           <td class="px-4 py-3 text-surface-100">{invite.email}</td>
-          <td class="font-mono-data px-4 py-3 text-surface-500">{invite.created_at}</td>
+          <td class="font-mono-data px-4 py-3 text-surface-500">{formatDateTime(invite.created_at)}</td>
           <td class="px-4 py-3">
             {#if invite.used_at}
               <span class="text-xs text-success-400">مستخدمة</span>

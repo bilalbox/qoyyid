@@ -39,7 +39,9 @@ $effect(() => {
     {#if job.error}
       <div class="flex items-center justify-between border-b border-surface-800 py-3">
         <span class="text-sm text-surface-500">الخطأ</span>
-        <span class="text-sm text-error-400">{job.error}</span>
+        <span class="text-sm text-error-400">
+          تعذّرت معالجة هذا الملف. حاول رفعه مرة أخرى أو تواصل مع المسؤول.
+        </span>
       </div>
     {/if}
   </div>

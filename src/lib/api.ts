@@ -1,4 +1,5 @@
 import { sha256Hex } from "../hash";
+import { arabicError } from "./errors";
 import { resolveUploadType } from "./file-type";
 
 export interface Job {
@@ -19,35 +20,44 @@ export function isTerminal(status: string): boolean {
 	return TERMINAL_STATUSES.has(status);
 }
 
+// A dropped connection would otherwise surface as the browser's English message.
+async function send(path: string, init?: RequestInit): Promise<Response> {
+	try {
+		return await fetch(path, init);
+	} catch {
+		throw new Error(arabicError("network error"));
+	}
+}
+
 export async function apiFetch(
 	path: string,
 	init?: RequestInit,
 ): Promise<Response> {
-	const res = await fetch(path, init);
+	const res = await send(path, init);
 	if (res.status === 401) {
 		window.location.href = "/login";
-		throw new Error("unauthorized");
+		throw new Error(arabicError("unauthorized"));
 	}
 	return res;
 }
 
 export async function listJobs(): Promise<Job[]> {
 	const res = await apiFetch("/jobs");
-	if (!res.ok) throw new Error(`failed to list jobs: ${res.status}`);
+	await throwOnError(res);
 	const data = (await res.json()) as { jobs: Job[] };
 	return data.jobs;
 }
 
 export async function getJob(id: string): Promise<Job> {
 	const res = await apiFetch(`/jobs/${id}`);
-	if (!res.ok) throw new Error(`failed to fetch job: ${res.status}`);
+	await throwOnError(res);
 	return res.json() as Promise<Job>;
 }
 
-async function throwOnError(res: Response): Promise<void> {
+export async function throwOnError(res: Response): Promise<void> {
 	if (res.ok) return;
-	const body = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
-	throw new Error((body as { error?: string }).error ?? `HTTP ${res.status}`);
+	const body = (await res.json().catch(() => ({}))) as { error?: string };
+	throw new Error(arabicError(body.error ?? ""));
 }
 
 export async function uploadJob(file: File): Promise<{ job_id: string }> {
@@ -78,19 +88,17 @@ export async function uploadJob(file: File): Promise<{ job_id: string }> {
 		};
 
 		if (!data.deduplicated && data.uploadUrl) {
-			const putRes = await fetch(data.uploadUrl, {
+			const putRes = await send(data.uploadUrl, {
 				method: "PUT",
 				headers: { "Content-Type": type },
 				body: file,
 			});
-			if (!putRes.ok)
-				throw new Error(`failed to upload to R2: ${putRes.status}`);
+			if (!putRes.ok) throw new Error("تعذّر رفع الملف. حاول مرة أخرى.");
 
 			const startRes = await apiFetch(`/jobs/${data.job_id}/start-audio`, {
 				method: "POST",
 			});
-			if (!startRes.ok)
-				throw new Error(`failed to start audio job: ${startRes.status}`);
+			await throwOnError(startRes);
 		}
 		return { job_id: data.job_id };
 	}

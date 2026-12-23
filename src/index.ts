@@ -174,10 +174,7 @@ app.notFound((c) => {
 });
 app.onError((err, _c) => {
 	console.error(err);
-	return json(
-		{ error: err instanceof Error ? err.message : "internal error" },
-		500,
-	);
+	return json({ error: "internal error" }, 500);
 });
 
 export default {

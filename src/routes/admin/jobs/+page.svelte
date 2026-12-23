@@ -4,6 +4,8 @@ import {
 	reproduceDocument,
 	reproduceDocx,
 } from "#lib/admin-api";
+import JobStatus from "#lib/components/JobStatus.svelte";
+import { formatDateTime } from "#lib/time";
 import { invalidateAll } from "$app/navigation";
 import type { PageProps } from "./$types";
 
@@ -54,15 +56,9 @@ async function run(action: "document" | "docx", job: AdminJob) {
           </td>
           <td class="px-4 py-3 text-surface-300">{job.user_email}</td>
           <td class="px-4 py-3">
-            {#if job.status === "done"}
-              <span class="text-xs text-success-400">مكتمل</span>
-            {:else if job.status === "failed"}
-              <span class="text-xs text-error-400" title={job.error ?? ""}>فشل</span>
-            {:else}
-              <span class="rubric-mark me-4 text-xs text-primary-300">{job.status}</span>
-            {/if}
+            <span title={job.error ?? ""}><JobStatus {job} /></span>
           </td>
-          <td class="font-mono-data px-4 py-3 text-surface-500">{job.created_at}</td>
+          <td class="font-mono-data px-4 py-3 text-surface-500">{formatDateTime(job.created_at)}</td>
           <td class="px-4 py-3 whitespace-nowrap">
             <span class="flex gap-3 text-xs">
               {#if job.available.pdf}

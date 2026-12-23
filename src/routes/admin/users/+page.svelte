@@ -1,5 +1,6 @@
 <script lang="ts">
 import { type AdminUser, setUserQuota } from "#lib/admin-api";
+import { formatDateTime } from "#lib/time";
 import { invalidateAll } from "$app/navigation";
 import type { PageProps } from "./$types";
 
@@ -92,7 +93,7 @@ async function saveQuota(user: AdminUser, field: QuotaField) {
             <div>{user.quota_minutes_used}/{user.quota_minutes_limit} دقيقة</div>
           </td>
           <td class="font-mono-data px-4 py-3 text-surface-300">{user.job_count}</td>
-          <td class="font-mono-data px-4 py-3 text-surface-500">{user.created_at}</td>
+          <td class="font-mono-data px-4 py-3 text-surface-500">{formatDateTime(user.created_at)}</td>
           <td class="px-4 py-3">
             {@render quotaForm(user, "quota_pages_limit", "حصة الصفحات")}
           </td>
