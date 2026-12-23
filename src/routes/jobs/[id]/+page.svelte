@@ -82,6 +82,12 @@ function remove() {
     <div class="mt-8 flex flex-wrap items-center gap-5">
       {#if job.status === "done"}
         <a href="/jobs/{job.id}/docx" class="btn-seal">تحميل .docx</a>
+        <a
+          href="/jobs/{job.id}/review"
+          class="text-sm text-surface-300 underline underline-offset-2 transition-colors hover:text-primary-300"
+        >
+          مراجعة النص
+        </a>
       {:else}
         <button type="button" class="btn-seal cursor-pointer" disabled={working} onclick={retry}>
           إعادة المحاولة

@@ -15,6 +15,7 @@ import {
 } from "docx";
 import {
 	digitsToInt,
+	parseTableRows,
 	SUPERSCRIPT_MARK_CLOSE,
 	SUPERSCRIPT_MARK_OPEN,
 } from "./mistral-mapping";
@@ -381,26 +382,14 @@ function writeHeading(
 	}
 }
 
-// A markdown table separator row like |---|:---:|.
-const TABLE_SEPARATOR_RE = /^[\s|:\-–—]+$/;
-
 // Renders a `table` block (lines = raw markdown table rows) as a real RTL
 // docx table. Falls back to plain paragraphs when no row parses.
 function writeTableBlock(
 	children: Array<Paragraph | Table>,
 	block: Block,
 ): void {
-	const rows: TableRow[] = [];
-	for (const line of block.lines) {
-		const raw = line.text.trim();
-		if (!raw || TABLE_SEPARATOR_RE.test(raw)) continue;
-		const cells = raw
-			.replace(/^\|/, "")
-			.replace(/\|$/, "")
-			.split("|")
-			.map((c) => c.trim());
-		if (!cells.some(Boolean)) continue;
-		rows.push(
+	const rows = parseTableRows(block.lines).map(
+		(cells) =>
 			new TableRow({
 				children: cells.map(
 					(cell) =>
@@ -414,8 +403,7 @@ function writeTableBlock(
 						}),
 				),
 			}),
-		);
-	}
+	);
 	if (!rows.length) {
 		for (const line of block.lines) {
 			if (!line.text.trim()) continue;

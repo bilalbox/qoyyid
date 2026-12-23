@@ -3,7 +3,7 @@ import type {
 	MistralOcrBlock,
 	MistralOcrPage,
 } from "./mistral";
-import type { Block, BlockType, Page } from "./types";
+import type { Block, BlockType, Line, Page } from "./types";
 
 /**
  * Maps Mistral OCR 4 page output into qoyyid's Document/Page/Block schema
@@ -179,6 +179,25 @@ function classifyMarkdownParagraph(raw: string): ClassifiedParagraph | null {
 	if (FOOTNOTE_RE.test(raw))
 		return { type: "footnote" as BlockType, text: raw };
 	return { type: "body" as BlockType, text: raw };
+}
+
+// A markdown table separator row like |---|:---:|.
+const TABLE_SEPARATOR_RE = /^[\s|:\-–—]+$/;
+
+/** The cells of a `table` block, whose lines are raw markdown table rows. */
+export function parseTableRows(lines: Line[]): string[][] {
+	const rows: string[][] = [];
+	for (const line of lines) {
+		const raw = line.text.trim();
+		if (!raw || TABLE_SEPARATOR_RE.test(raw)) continue;
+		const cells = raw
+			.replace(/^\|/, "")
+			.replace(/\|$/, "")
+			.split("|")
+			.map((c) => c.trim());
+		if (cells.some(Boolean)) rows.push(cells);
+	}
+	return rows;
 }
 
 // --- running-header candidates (book title / section header repeated on

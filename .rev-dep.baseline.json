@@ -14,6 +14,11 @@
       ],
       "unresolved-imports": [
         {
+          "file": "src/routes/+error.svelte",
+          "request": "$app/state",
+          "kind": "literal"
+        },
+        {
           "file": "src/routes/+layout.svelte",
           "request": "$app/state",
           "kind": "literal"
@@ -115,6 +120,16 @@
         },
         {
           "file": "src/routes/jobs/[id]/+page.ts",
+          "request": "./$types",
+          "kind": "literal"
+        },
+        {
+          "file": "src/routes/jobs/[id]/review/+page.svelte",
+          "request": "./$types",
+          "kind": "literal"
+        },
+        {
+          "file": "src/routes/jobs/[id]/review/+page.ts",
           "request": "./$types",
           "kind": "literal"
         },

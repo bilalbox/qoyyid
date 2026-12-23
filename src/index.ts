@@ -171,6 +171,11 @@ app.post("/jobs/:id/retry", (c) =>
 app.delete("/jobs/:id", (c) =>
 	handleDeleteJob(c.env, c.get("user"), c.req.param("id")),
 );
+app.get("/jobs/:id/review", (c) =>
+	isPageLoad(c)
+		? c.env.ASSETS.fetch(c.req.raw)
+		: json({ error: "not found" }, 404),
+);
 app.get("/jobs/:id/docx", (c) =>
 	handleGetDocx(c.env, c.get("user"), c.req.param("id")),
 );

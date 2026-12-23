@@ -185,6 +185,34 @@ describe("Worker HTTP API & Middleware", () => {
 		expect(html).toContain("Job Detail SPA");
 	});
 
+	it("GET /jobs/:id/review serves the SPA to a logged-in page load", async () => {
+		const env = createTestEnv();
+		await seedUser(env);
+		const auth = await seedSession(env, "user-1");
+
+		const res = await worker.fetch(
+			new Request("http://localhost/jobs/job-1/review", {
+				headers: { ...auth, Accept: "text/html" },
+			}),
+			env,
+		);
+
+		expect(res.status).toBe(200);
+		expect(await res.text()).toBe("<!DOCTYPE html>");
+	});
+
+	it("GET /jobs/:id/review redirects a logged-out page load", async () => {
+		const res = await worker.fetch(
+			new Request("http://localhost/jobs/job-1/review", {
+				headers: { Accept: "text/html" },
+			}),
+			createTestEnv(),
+		);
+
+		expect(res.status).toBe(302);
+		expect(res.headers.get("location")).toBe("/login");
+	});
+
 	it("GET /unknown returns 404 JSON", async () => {
 		const env = createMockEnv();
 		const req = new Request("http://localhost/unknown");

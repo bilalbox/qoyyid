@@ -1,5 +1,6 @@
 import { sha256Hex } from "../hash";
 import { MAX_PDF_BYTES } from "../http";
+import type { Document } from "../types";
 import { arabicError } from "./errors";
 import { resolveUploadType } from "./file-type";
 
@@ -61,6 +62,12 @@ export async function retryJob(id: string): Promise<void> {
 
 export async function deleteJob(id: string): Promise<void> {
 	await throwOnError(await apiFetch(`/jobs/${id}`, { method: "DELETE" }));
+}
+
+export async function getDocument(id: string): Promise<Document> {
+	const res = await apiFetch(`/jobs/${id}/document`);
+	await throwOnError(res);
+	return res.json() as Promise<Document>;
 }
 
 export async function throwOnError(res: Response): Promise<void> {
