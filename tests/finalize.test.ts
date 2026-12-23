@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { jobKeys } from "../src/http";
-import { finalizeJob } from "../src/merge";
+import { finalizeJob, markJobFailed } from "../src/merge";
 import { getJson } from "../src/r2";
 import type { Document, Env } from "../src/types";
 import { createTestEnv, seedJob, seedUser, selectAll } from "./helpers/env";
@@ -136,5 +136,57 @@ describe("finalizeJob", () => {
 		]);
 		expect(await usage(env)).toEqual([]);
 		expect((await env.BUCKET.list({ prefix: "jobs/" })).objects).toEqual([]);
+	});
+
+	it("retries a failed download, then fails on the third attempt", async () => {
+		const env = createTestEnv();
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		await seedUser(env);
+		await seedJob(env);
+		stubFetch({
+			[`GET ${MISTRAL}/files/out-1/content`]: () =>
+				new Response("down", { status: 503 }),
+		});
+
+		for (const _attempt of [1, 2]) {
+			await finalizeJob(env, "job-1", SUCCESS);
+			expect(await jobState(env)).toEqual([
+				expect.objectContaining({ status: "batch_running", error: null }),
+			]);
+		}
+		await expect(finalizeJob(env, "job-1", SUCCESS)).rejects.toThrow(
+			"HTTP 503",
+		);
+
+		expect(await jobState(env)).toEqual([
+			expect.objectContaining({ status: "failed" }),
+		]);
+		expect(await usage(env)).toEqual([]);
+	});
+
+	it("does not finalize a job that already failed", async () => {
+		const env = createTestEnv();
+		await seedUser(env);
+		await seedJob(env, { status: "failed", error: "earlier" });
+		const requests = stubFetch({});
+
+		await finalizeJob(env, "job-1", SUCCESS);
+
+		expect(requests).toEqual([]);
+		expect(await jobState(env)).toEqual([
+			expect.objectContaining({ status: "failed", error: "earlier" }),
+		]);
+	});
+
+	it("never overwrites a done job with a failure", async () => {
+		const env = createTestEnv();
+		await seedUser(env);
+		await seedJob(env, { status: "done" });
+
+		await markJobFailed(env, "job-1", "late error");
+
+		expect(await jobState(env)).toEqual([
+			expect.objectContaining({ status: "done", error: null }),
+		]);
 	});
 });

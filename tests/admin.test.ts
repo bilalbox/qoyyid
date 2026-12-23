@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { jobKeys } from "../src/http";
 import worker from "../src/index";
+import { finalizeJob } from "../src/merge";
 import { putJson } from "../src/r2";
 import type { Env, JobRow } from "../src/types";
 import {
@@ -11,7 +12,7 @@ import {
 	selectAll,
 } from "./helpers/env";
 import { stubFetch } from "./helpers/fetch";
-import { audioResult, pdfResult } from "./helpers/mistral";
+import { audioResult, jsonl, MISTRAL, pdfResult } from "./helpers/mistral";
 
 async function setup(job: Partial<JobRow> = {}) {
 	const env = createTestEnv();
@@ -74,6 +75,26 @@ describe("admin reproduce-document", () => {
 		expect((await reproduce(env, admin)).status).toBe(200);
 		expect(await state(env)).toEqual(charged);
 		expect(requests).toEqual([]);
+	});
+
+	it("does not charge again for a job that finalize already charged", async () => {
+		const { env, admin } = await setup({ status: "batch_submitted" });
+		stubFetch({
+			[`GET ${MISTRAL}/files/out-1/content`]: () => jsonl(pdfResult("job-1")),
+		});
+
+		await finalizeJob(env, "job-1", {
+			id: "batch-1",
+			status: "SUCCESS",
+			output_file: "out-1",
+		});
+		await reproduce(env, admin);
+
+		expect(await state(env)).toEqual({
+			jobs: [{ status: "done", error: null }],
+			usage: [{ kind: "ocr_pages", quantity: 1 }],
+			quota: [{ quota_pages_used: 1, quota_minutes_used: 0 }],
+		});
 	});
 
 	it("charges a reproduced audio job in minutes", async () => {

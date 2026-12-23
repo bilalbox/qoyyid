@@ -5,6 +5,7 @@ import { buildDocumentAndDocx, type JobForBuild } from "./merge";
 import type { MistralBatchResultLine } from "./mistral";
 import { exists, getJson, putBytes, putJson } from "./r2";
 import type { Document, Env } from "./types";
+import { chargeStatements } from "./usage";
 import type { Session, User } from "./users";
 
 type Variables = { user: User; session: Session };
@@ -203,8 +204,7 @@ admin.get("/admin/jobs/:id/docx", async (c) => {
  * Re-runs mapping + docx-export from the job's permanently-stored Mistral
  * response (never re-contacts Mistral), overwrites document.json/output.docx
  * in place, and can flip a job that failed at the mapping/docx stage back to
- * 'done'. Quota is only charged if this job never had a usage_events row —
- * a job already 'done' being reproduced isn't charged again.
+ * 'done'. chargeStatements only charges a job that was never charged.
  */
 admin.post("/admin/api/jobs/:id/reproduce-document", async (c) => {
 	const jobId = c.req.param("id");
@@ -242,33 +242,12 @@ admin.post("/admin/api/jobs/:id/reproduce-document", async (c) => {
 		"application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 	);
 
-	const usageKind = row.modality === "audio" ? "asr_minutes" : "ocr_pages";
-	const alreadyCharged = await c.env.DB.prepare(
-		"SELECT 1 FROM usage_events WHERE job_id = ? AND kind = ?",
-	)
-		.bind(jobId, usageKind)
-		.first();
-
-	const statements = [
+	await c.env.DB.batch([
 		c.env.DB.prepare(
 			`UPDATE jobs SET status = 'done', error = NULL, mistral_units_processed = ?, updated_at = datetime('now') WHERE id = ?`,
 		).bind(build.unitsProcessed, jobId),
-	];
-	if (!alreadyCharged) {
-		statements.push(
-			c.env.DB.prepare(
-				`INSERT INTO usage_events (id, user_id, job_id, kind, quantity) SELECT lower(hex(randomblob(16))), user_id, ?, ?, ? FROM jobs WHERE id = ?`,
-			).bind(jobId, usageKind, build.unitsProcessed, jobId),
-			row.modality === "audio"
-				? c.env.DB.prepare(
-						`UPDATE users SET quota_minutes_used = quota_minutes_used + ? WHERE id = (SELECT user_id FROM jobs WHERE id = ?)`,
-					).bind(build.unitsProcessed, jobId)
-				: c.env.DB.prepare(
-						`UPDATE users SET quota_pages_used = quota_pages_used + ? WHERE id = (SELECT user_id FROM jobs WHERE id = ?)`,
-					).bind(build.unitsProcessed, jobId),
-		);
-	}
-	await c.env.DB.batch(statements as Parameters<typeof c.env.DB.batch>[0]);
+		...chargeStatements(c.env.DB, jobId, row.modality, build.unitsProcessed),
+	]);
 
 	return json({ success: true });
 });

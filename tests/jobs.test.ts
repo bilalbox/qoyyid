@@ -234,4 +234,70 @@ describe("job routes", () => {
 			expect.objectContaining({ endpoint: "/v1/audio/transcriptions" }),
 		);
 	});
+
+	it("gives an interrupted audio upload a new URL for the same job", async () => {
+		const env = createTestEnv();
+		await seedUser(env);
+		const auth = await seedSession(env, "user-1");
+		await seedJob(env, {
+			modality: "audio",
+			status: "uploading",
+			file_key: "uploads/abc123.mp3",
+			mistral_batch_job_id: null,
+		});
+		await env.DB.prepare(
+			"UPDATE jobs SET updated_at = datetime('now', '-1 day')",
+		).run();
+
+		const res = await send(env, "/jobs/audio-upload", {
+			method: "POST",
+			headers: auth,
+			body: JSON.stringify({
+				sha256: "abc123",
+				filename: "lesson.mp3",
+				contentType: "audio/mpeg",
+			}),
+		});
+
+		expect(res.status).toBe(200);
+		const body = (await res.json()) as Record<string, string>;
+		expect(body).toEqual({
+			job_id: "job-1",
+			sha256: "abc123",
+			uploadUrl: expect.stringContaining("uploads/abc123.mp3"),
+			status: "uploading",
+		});
+		expect(
+			await selectAll(
+				env,
+				"SELECT id, updated_at > datetime('now', '-1 minute') AS bumped FROM jobs",
+			),
+		).toEqual([{ id: "job-1", bumped: 1 }]);
+	});
+
+	it("submits once when an audio job is started twice at once", async () => {
+		const env = createTestEnv();
+		await seedUser(env);
+		const auth = await seedSession(env, "user-1");
+		await seedJob(env, {
+			modality: "audio",
+			status: "uploading",
+			file_key: "uploads/abc123.mp3",
+			mistral_batch_job_id: null,
+		});
+		await env.BUCKET.put("uploads/abc123.mp3", "audio");
+		const requests = stubSubmission();
+		const start = () =>
+			send(env, "/jobs/job-1/start-audio", { method: "POST", headers: auth });
+
+		const responses = await Promise.all([start(), start()]);
+
+		expect(responses.map((r) => r.status).sort()).toEqual([200, 400]);
+		expect(requests.filter((r) => r.url.endsWith("/batch/jobs"))).toHaveLength(
+			1,
+		);
+		expect(await jobs(env)).toEqual([
+			expect.objectContaining({ status: "batch_submitted" }),
+		]);
+	});
 });

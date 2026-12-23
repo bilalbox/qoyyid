@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { jobKeys } from "../src/http";
 import worker from "../src/index";
-import type { Env } from "../src/types";
+import type { Env, JobRow } from "../src/types";
 import {
 	createTestContext,
 	createTestEnv,
@@ -11,6 +11,65 @@ import {
 } from "./helpers/env";
 import { stubFetch } from "./helpers/fetch";
 import { jsonl, MISTRAL, pdfResult } from "./helpers/mistral";
+
+const PDF_KEY = "uploads/abc123.pdf";
+
+/** Backdates a job, as if nothing had touched it for that long. */
+async function age(env: Env, age: string, id = "job-1") {
+	await env.DB.prepare(
+		"UPDATE jobs SET updated_at = datetime('now', ?) WHERE id = ?",
+	)
+		.bind(`-${age}`, id)
+		.run();
+}
+
+async function seedStale(
+	job: Partial<JobRow>,
+	staleFor: string,
+	attempts: { submit?: number; merge?: number } = {},
+) {
+	const env = createTestEnv();
+	await seedUser(env);
+	await seedJob(env, job);
+	await env.DB.prepare(
+		"UPDATE jobs SET submit_attempts = ?, merge_attempts = ?",
+	)
+		.bind(attempts.submit ?? 0, attempts.merge ?? 0)
+		.run();
+	await age(env, staleFor);
+	return env;
+}
+
+const UNSUBMITTED = { status: "uploaded", mistral_batch_job_id: null };
+
+function stubResubmission() {
+	let uploads = 0;
+	return stubFetch({
+		[`POST ${MISTRAL}/files`]: () => Response.json({ id: `file-${++uploads}` }),
+		[`POST ${MISTRAL}/batch/jobs`]: () => Response.json({ id: "batch-new" }),
+		[`GET ${MISTRAL}/batch/jobs/batch-new`]: batch("batch-new", "QUEUED"),
+	});
+}
+
+function stubSuccess() {
+	return stubFetch({
+		[`GET ${MISTRAL}/batch/jobs/batch-1`]: batch("batch-1", "SUCCESS", {
+			output_file: "out-1",
+		}),
+		[`GET ${MISTRAL}/files/out-1/content`]: () => jsonl(pdfResult("job-1")),
+	});
+}
+
+function calls(requests: Request[], ending: string) {
+	return requests.filter((r) => r.url.endsWith(ending)).length;
+}
+
+function jobRow(env: Env) {
+	return selectAll(
+		env,
+		"SELECT status, error, mistral_batch_job_id, submit_attempts, merge_attempts FROM jobs",
+	);
+}
 
 async function runCron(env: Env): Promise<void> {
 	const ctx = createTestContext();
@@ -117,5 +176,266 @@ describe("scheduled batch polling", () => {
 			"poll failed for job a",
 			expect.any(Error),
 		);
+	});
+});
+
+describe("batch statuses", () => {
+	it("fails a job whose batch timed out", async () => {
+		const env = createTestEnv();
+		await seedUser(env);
+		await seedJob(env);
+		stubFetch({
+			[`GET ${MISTRAL}/batch/jobs/batch-1`]: batch(
+				"batch-1",
+				"TIMEOUT_EXCEEDED",
+			),
+		});
+
+		await runCron(env);
+
+		expect(await jobs(env)).toEqual([
+			{
+				id: "job-1",
+				status: "failed",
+				error: "Mistral batch job timeout_exceeded",
+			},
+		]);
+	});
+
+	it.each(["QUEUED", "CANCELLATION_REQUESTED"])(
+		"keeps waiting on %s",
+		async (status) => {
+			const env = createTestEnv();
+			await seedUser(env);
+			await seedJob(env);
+			stubFetch({
+				[`GET ${MISTRAL}/batch/jobs/batch-1`]: batch("batch-1", status),
+			});
+
+			await runCron(env);
+
+			expect(await jobs(env)).toEqual([
+				{ id: "job-1", status: "batch_submitted", error: null },
+			]);
+		},
+	);
+
+	it("does not pull a job out of merging on a stale RUNNING poll", async () => {
+		const env = createTestEnv();
+		await seedUser(env);
+		await seedJob(env);
+		stubFetch({
+			[`GET ${MISTRAL}/batch/jobs/batch-1`]: async () => {
+				// Another run claims the merge while this poll is in flight.
+				await env.DB.prepare("UPDATE jobs SET status = 'merging'").run();
+				return Response.json({ id: "batch-1", status: "RUNNING" });
+			},
+		});
+
+		await runCron(env);
+
+		expect(await jobs(env)).toEqual([
+			{ id: "job-1", status: "merging", error: null },
+		]);
+	});
+});
+
+describe("stale job sweep", () => {
+	it("fails an upload that was never completed", async () => {
+		const env = await seedStale(
+			{ status: "uploading", mistral_batch_job_id: null },
+			"3 hours",
+		);
+		stubFetch({});
+
+		await runCron(env);
+
+		expect(await jobs(env)).toEqual([
+			{ id: "job-1", status: "failed", error: "upload was never completed" },
+		]);
+	});
+
+	it.each([
+		["uploading", "1 hour"],
+		["uploaded", "10 minutes"],
+		["file_uploaded", "10 minutes"],
+		["merging", "15 minutes"],
+	])("leaves a fresh %s job alone", async (status, staleFor) => {
+		const env = await seedStale(
+			{ status, mistral_batch_job_id: null },
+			staleFor,
+		);
+		const requests = stubFetch({});
+
+		await runCron(env);
+
+		expect(requests).toEqual([]);
+		expect(await jobRow(env)).toEqual([
+			expect.objectContaining({
+				status,
+				submit_attempts: 0,
+				merge_attempts: 0,
+			}),
+		]);
+	});
+
+	it("resubmits a stale PDF from the bytes in R2", async () => {
+		const env = await seedStale(UNSUBMITTED, "20 minutes");
+		await env.BUCKET.put(PDF_KEY, "%PDF stored");
+		const requests = stubResubmission();
+
+		await runCron(env);
+
+		const form = await requests[0]?.formData();
+		expect(form?.get("purpose")).toBe("ocr");
+		expect(await (form?.get("file") as File | undefined)?.text()).toBe(
+			"%PDF stored",
+		);
+		expect(await jobRow(env)).toEqual([
+			expect.objectContaining({
+				status: "batch_submitted",
+				mistral_batch_job_id: "batch-new",
+				submit_attempts: 1,
+			}),
+		]);
+	});
+
+	it("reuses the Mistral file of a stale file_uploaded job", async () => {
+		const env = await seedStale(
+			{
+				status: "file_uploaded",
+				mistral_file_id: "file-old",
+				mistral_batch_job_id: null,
+			},
+			"20 minutes",
+		);
+		const requests = stubResubmission();
+
+		await runCron(env);
+
+		expect(calls(requests, "/files")).toBe(1);
+		const form = await requests[0]?.formData();
+		expect(form?.get("purpose")).toBe("batch");
+		const line = await (form?.get("file") as File | undefined)?.text();
+		expect(line).toContain('"file_id":"file-old"');
+		expect(await jobRow(env)).toEqual([
+			expect.objectContaining({ status: "batch_submitted" }),
+		]);
+	});
+
+	it("resubmits a stale audio job", async () => {
+		const env = await seedStale(
+			{ ...UNSUBMITTED, modality: "audio", file_key: "uploads/abc123.mp3" },
+			"20 minutes",
+		);
+		await env.BUCKET.put("uploads/abc123.mp3", "audio");
+		const requests = stubResubmission();
+
+		await runCron(env);
+
+		expect(await requests[1]?.json()).toEqual(
+			expect.objectContaining({ endpoint: "/v1/audio/transcriptions" }),
+		);
+		expect(await jobRow(env)).toEqual([
+			expect.objectContaining({ status: "batch_submitted" }),
+		]);
+	});
+
+	it("fails a stale job whose upload is gone", async () => {
+		const env = await seedStale(UNSUBMITTED, "20 minutes");
+		const requests = stubResubmission();
+
+		await runCron(env);
+
+		expect(requests).toEqual([]);
+		expect(await jobs(env)).toEqual([
+			{ id: "job-1", status: "failed", error: "uploaded file is missing" },
+		]);
+	});
+
+	it("gives up on a submission after three retries", async () => {
+		const env = await seedStale(UNSUBMITTED, "20 minutes");
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		await env.BUCKET.put(PDF_KEY, "%PDF");
+		const requests = stubFetch({
+			[`POST ${MISTRAL}/files`]: () => new Response("down", { status: 503 }),
+		});
+
+		for (let run = 0; run < 6; run++) {
+			await runCron(env);
+			await age(env, "20 minutes");
+		}
+
+		expect(requests).toHaveLength(3);
+		expect(await jobRow(env)).toEqual([
+			expect.objectContaining({
+				status: "failed",
+				error: "could not submit to Mistral after 3 retries",
+				submit_attempts: 3,
+			}),
+		]);
+	});
+
+	it("finalizes a stale merge in the same run", async () => {
+		const env = await seedStale({ status: "merging" }, "30 minutes", {
+			merge: 1,
+		});
+		stubSuccess();
+
+		await runCron(env);
+
+		expect(await jobRow(env)).toEqual([
+			expect.objectContaining({ status: "done", merge_attempts: 2 }),
+		]);
+	});
+
+	it("fails a merge that was interrupted three times", async () => {
+		const env = await seedStale({ status: "merging" }, "30 minutes", {
+			merge: 3,
+		});
+		const requests = stubFetch({});
+
+		await runCron(env);
+
+		expect(requests).toEqual([]);
+		expect(await jobs(env)).toEqual([
+			{
+				id: "job-1",
+				status: "failed",
+				error: "processing was interrupted 3 times",
+			},
+		]);
+	});
+});
+
+describe("overlapping cron runs", () => {
+	it("resubmit a stale job once", async () => {
+		const env = await seedStale(UNSUBMITTED, "20 minutes");
+		await env.BUCKET.put(PDF_KEY, "%PDF");
+		const requests = stubResubmission();
+
+		await Promise.all([runCron(env), runCron(env)]);
+
+		expect(calls(requests, "/batch/jobs")).toBe(1);
+		expect(await jobRow(env)).toEqual([
+			expect.objectContaining({ submit_attempts: 1 }),
+		]);
+	});
+
+	it("finalize a successful batch once", async () => {
+		const env = createTestEnv();
+		await seedUser(env);
+		await seedJob(env);
+		const requests = stubSuccess();
+
+		await Promise.all([runCron(env), runCron(env)]);
+
+		expect(calls(requests, "/content")).toBe(1);
+		expect(await selectAll(env, "SELECT quantity FROM usage_events")).toEqual([
+			{ quantity: 1 },
+		]);
+		expect(await jobRow(env)).toEqual([
+			expect.objectContaining({ status: "done", merge_attempts: 1 }),
+		]);
 	});
 });

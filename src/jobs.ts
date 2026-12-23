@@ -99,47 +99,91 @@ export async function handleCreateJob(
 		.run();
 
 	ctx.waitUntil(
-		(async () => {
-			try {
-				await submitToMistral(
-					env,
-					jobId,
-					bytes,
-					fileField.name || "document.pdf",
-				);
-			} catch (e) {
-				console.error("submit to mistral failed", e);
-				await markJobFailed(
-					env,
-					jobId,
-					e instanceof Error ? e.message : String(e),
-				);
-			}
-		})(),
+		submitOrFail(
+			env,
+			{ id: jobId, modality: "pdf", file_key: fileKey, mistral_file_id: null },
+			{ bytes, filename: fileField.name || "document.pdf" },
+		),
 	);
 
 	return json({ job_id: jobId, sha256, status: "uploaded" }, 201);
 }
 
-async function submitToMistral(
+export interface SubmittableJob {
+	id: string;
+	modality: "pdf" | "audio";
+	file_key: string;
+	mistral_file_id: string | null;
+}
+
+interface PdfSource {
+	bytes: ArrayBuffer;
+	filename: string;
+}
+
+async function readStoredPdf(env: Env, fileKey: string): Promise<PdfSource> {
+	const object = await env.BUCKET.get(fileKey);
+	if (!object) throw new Error("uploaded file is missing");
+	return { bytes: await object.arrayBuffer(), filename: "document.pdf" };
+}
+
+async function uploadPdf(
 	env: Env,
-	jobId: string,
-	bytes: ArrayBuffer,
-	filename: string,
-): Promise<void> {
+	job: SubmittableJob,
+	source?: PdfSource,
+): Promise<string> {
+	const { bytes, filename } =
+		source ?? (await readStoredPdf(env, job.file_key));
 	const fileId = await uploadFileToMistral(env, bytes, filename, "ocr");
 	await env.DB.prepare(
 		`UPDATE jobs SET status = 'file_uploaded', mistral_file_id = ?, updated_at = datetime('now') WHERE id = ?`,
 	)
-		.bind(fileId, jobId)
+		.bind(fileId, job.id)
 		.run();
+	return fileId;
+}
 
-	const batchJobId = await submitBatchOcrJob(env, jobId, fileId);
+/**
+ * Submits a job's batch to Mistral, for both the request path and the cron's
+ * resubmission. `source` spares the request path a second read from R2.
+ */
+export async function submitJob(
+	env: Env,
+	job: SubmittableJob,
+	source?: PdfSource,
+): Promise<void> {
+	// Audio batches reference the uploaded file via a presigned GET URL embedded
+	// in the batch JSONL, rather than uploading the file bytes to Mistral first.
+	const batchJobId =
+		job.modality === "audio"
+			? await submitBatchAudioJob(env, job.id, job.file_key)
+			: await submitBatchOcrJob(
+					env,
+					job.id,
+					job.mistral_file_id ?? (await uploadPdf(env, job, source)),
+				);
 	await env.DB.prepare(
 		`UPDATE jobs SET status = 'batch_submitted', mistral_batch_job_id = ?, updated_at = datetime('now') WHERE id = ?`,
 	)
-		.bind(batchJobId, jobId)
+		.bind(batchJobId, job.id)
 		.run();
+}
+
+async function submitOrFail(
+	env: Env,
+	job: SubmittableJob,
+	source?: PdfSource,
+): Promise<void> {
+	try {
+		await submitJob(env, job, source);
+	} catch (e) {
+		console.error("submit to mistral failed", e);
+		await markJobFailed(
+			env,
+			job.id,
+			e instanceof Error ? e.message : String(e),
+		);
+	}
 }
 
 export async function handleListJobs(env: Env, user: User): Promise<Response> {
@@ -210,6 +254,26 @@ export async function handleGetDocument(
 	return json(doc);
 }
 
+/**
+ * A fresh upload URL for a job whose browser upload never finished. Bumping
+ * updated_at keeps the cron sweep from expiring it mid-upload. Returns null if
+ * the job has since moved on.
+ */
+async function resumeAudioUpload(
+	env: Env,
+	jobId: string,
+	fileKey: string,
+	contentType: string,
+): Promise<string | null> {
+	const bumped = await env.DB.prepare(
+		"UPDATE jobs SET file_key = ?, updated_at = datetime('now') WHERE id = ? AND status = 'uploading'",
+	)
+		.bind(fileKey, jobId)
+		.run();
+	if (bumped.meta.changes !== 1) return null;
+	return generatePresignedPutUrl(env, fileKey, contentType);
+}
+
 export async function handleCreateAudioUpload(
 	request: Request,
 	env: Env,
@@ -241,6 +305,23 @@ export async function handleCreateAudioUpload(
 
 	const fileKey = uploadFileKey(sha256, extension);
 	const existing = await findExistingJob(env, sha256, user.id, "audio");
+
+	if (existing?.status === "uploading") {
+		const resumed = await resumeAudioUpload(
+			env,
+			existing.id,
+			fileKey,
+			contentType,
+		);
+		if (resumed) {
+			return json({
+				job_id: existing.id,
+				sha256,
+				uploadUrl: resumed,
+				status: "uploading",
+			});
+		}
+	}
 
 	if (existing && existing.status !== "failed") {
 		return json(
@@ -302,40 +383,23 @@ export async function handleStartAudioJob(
 		);
 	}
 
-	// Mark as uploaded and start processing
-	await env.DB.prepare("UPDATE jobs SET status = 'uploaded' WHERE id = ?")
+	// Conditional, so that of two concurrent starts only one submits.
+	const started = await env.DB.prepare(
+		"UPDATE jobs SET status = 'uploaded', updated_at = datetime('now') WHERE id = ? AND status = 'uploading'",
+	)
 		.bind(jobId)
 		.run();
+	if (started.meta.changes !== 1)
+		return json({ error: "invalid status: uploaded" }, 400);
 
-	// Audio batches reference the uploaded file via a presigned GET URL embedded
-	// in the batch JSONL, rather than uploading the file bytes to Mistral first.
 	ctx.waitUntil(
-		(async () => {
-			try {
-				await submitAudioToMistral(env, jobId, job.file_key);
-			} catch (e) {
-				console.error("submit to mistral failed", e);
-				await markJobFailed(
-					env,
-					jobId,
-					e instanceof Error ? e.message : String(e),
-				);
-			}
-		})(),
+		submitOrFail(env, {
+			id: jobId,
+			modality: "audio",
+			file_key: job.file_key,
+			mistral_file_id: null,
+		}),
 	);
 
 	return json({ success: true, status: "uploaded" });
-}
-
-async function submitAudioToMistral(
-	env: Env,
-	jobId: string,
-	fileKey: string,
-): Promise<void> {
-	const batchJobId = await submitBatchAudioJob(env, jobId, fileKey);
-	await env.DB.prepare(
-		`UPDATE jobs SET status = 'batch_submitted', mistral_batch_job_id = ?, updated_at = datetime('now') WHERE id = ?`,
-	)
-		.bind(batchJobId, jobId)
-		.run();
 }

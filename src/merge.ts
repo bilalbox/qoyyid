@@ -16,6 +16,10 @@ import {
 import { normalizeDocument } from "./normalize";
 import { putBytes, putJson } from "./r2";
 import type { Document, Env, Page } from "./types";
+import { chargeStatements } from "./usage";
+
+/** Tries allowed for each recoverable stage before a job is failed for good. */
+export const MAX_ATTEMPTS = 3;
 
 interface JobForMerge {
 	id: string;
@@ -25,6 +29,7 @@ interface JobForMerge {
 	title: string | null;
 	mistral_batch_job_id: string | null;
 	modality: "pdf" | "audio";
+	merge_attempts: number;
 }
 
 export interface JobForBuild {
@@ -127,6 +132,29 @@ async function describeMissingOutput(
 }
 
 /**
+ * A failed download is usually transient, so while attempts remain the job goes
+ * back to the pollable state and this returns null for the next cron to retry.
+ */
+async function downloadResults(
+	env: Env,
+	job: JobForMerge,
+	outputFileId: string,
+): Promise<MistralBatchResultLine[] | null> {
+	try {
+		return await fetchBatchResult(env, outputFileId);
+	} catch (e) {
+		if (job.merge_attempts >= MAX_ATTEMPTS) throw e;
+		console.error(`download failed for job ${job.id}, will retry`, e);
+		await env.DB.prepare(
+			"UPDATE jobs SET status = 'batch_running', updated_at = datetime('now') WHERE id = ? AND status = 'merging'",
+		)
+			.bind(job.id)
+			.run();
+		return null;
+	}
+}
+
+/**
  * Fetches the completed Mistral batch result, maps it to qoyyid's Document
  * schema, builds the .docx, stores both in R2, and logs quota usage from
  * Mistral's own reported page count (never from client input — see plan §5
@@ -143,14 +171,14 @@ export async function finalizeJob(
 	// invocations racing on the same job would both reach the usage_events/quota
 	// writes below and double-charge the user's quota for one document.
 	const claimed = await env.DB.prepare(
-		"UPDATE jobs SET status = 'merging', updated_at = datetime('now') WHERE id = ? AND status != 'merging' AND status != 'done'",
+		"UPDATE jobs SET status = 'merging', merge_attempts = merge_attempts + 1, updated_at = datetime('now') WHERE id = ? AND status IN ('batch_submitted', 'batch_running')",
 	)
 		.bind(jobId)
 		.run();
 	if (claimed.meta.changes === 0) return;
 
 	const row = await env.DB.prepare(
-		"SELECT id, user_id, sha256, file_key, title, mistral_batch_job_id, modality FROM jobs WHERE id = ?",
+		"SELECT id, user_id, sha256, file_key, title, mistral_batch_job_id, modality, merge_attempts FROM jobs WHERE id = ?",
 	)
 		.bind(jobId)
 		.first<JobForMerge>();
@@ -162,7 +190,8 @@ export async function finalizeJob(
 		if (!batchStatus.output_file) {
 			throw new Error(await describeMissingOutput(env, jobId, batchStatus));
 		}
-		const results = await fetchBatchResult(env, batchStatus.output_file);
+		const results = await downloadResults(env, row, batchStatus.output_file);
+		if (!results) return;
 		const resultLine = results.find((r) => r.custom_id === jobId);
 		if (!resultLine) {
 			throw new Error(`no OCR result for job ${jobId} in batch output`);
@@ -188,20 +217,11 @@ export async function finalizeJob(
 			"application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 		);
 
-		const usageKind = row.modality === "audio" ? "asr_minutes" : "ocr_pages";
-		const quotaColumn =
-			row.modality === "audio" ? "quota_minutes_used" : "quota_pages_used";
-
 		await env.DB.batch([
 			env.DB.prepare(
 				`UPDATE jobs SET status = 'done', error = NULL, mistral_units_processed = ?, updated_at = datetime('now') WHERE id = ?`,
 			).bind(unitsProcessed, jobId),
-			env.DB.prepare(
-				`INSERT INTO usage_events (id, user_id, job_id, kind, quantity) SELECT lower(hex(randomblob(16))), user_id, ?, ?, ? FROM jobs WHERE id = ?`,
-			).bind(jobId, usageKind, unitsProcessed, jobId),
-			env.DB.prepare(
-				`UPDATE users SET ${quotaColumn} = ${quotaColumn} + ? WHERE id = (SELECT user_id FROM jobs WHERE id = ?)`,
-			).bind(unitsProcessed, jobId),
+			...chargeStatements(env.DB, jobId, row.modality, unitsProcessed),
 		]);
 
 		await notifyUser(env, row.user_id, {
@@ -223,7 +243,7 @@ export async function markJobFailed(
 	error: string,
 ): Promise<void> {
 	const row = await env.DB.prepare(
-		`UPDATE jobs SET status = 'failed', error = ?, updated_at = datetime('now') WHERE id = ? RETURNING user_id, title`,
+		`UPDATE jobs SET status = 'failed', error = ?, updated_at = datetime('now') WHERE id = ? AND status != 'done' RETURNING user_id, title`,
 	)
 		.bind(error, jobId)
 		.first<{ user_id: string; title: string | null }>();

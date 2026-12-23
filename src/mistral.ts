@@ -139,7 +139,15 @@ export async function submitBatchAudioJob(
 
 export interface MistralBatchJobStatus {
 	id: string;
-	status: "QUEUED" | "RUNNING" | "SUCCESS" | "FAILED" | "CANCELLED" | string;
+	status:
+		| "QUEUED"
+		| "RUNNING"
+		| "SUCCESS"
+		| "FAILED"
+		| "TIMEOUT_EXCEEDED"
+		| "CANCELLATION_REQUESTED"
+		| "CANCELLED"
+		| string;
 	output_file?: string | null;
 	error_file?: string | null;
 	// Batch-level error summary (e.g. `[{ message: "HTTP Error, status code: 504", count: 1 }]`)
