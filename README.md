@@ -15,6 +15,8 @@ pnpm dev               # http://localhost:8787
 
 Register `http://localhost:8787/auth/google/callback` on the Google OAuth client. Mistral has no sandbox — local runs hit the real API.
 
+Audio uploads also need the R2 credentials and a bucket CORS rule (see [DEPLOY.md](DEPLOY.md)), and an admin must grant the user minutes first.
+
 Secrets stay in `.env` / `wrangler secret` — never in `wrangler.jsonc` `vars`.
 
 ## Deploy

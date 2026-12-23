@@ -41,7 +41,10 @@ let onAdminRoute = $derived(page.url.pathname.startsWith("/admin"));
           </a>
         {/if}
         <span class="font-mono-data text-xs text-surface-500">
-          {data.me.quota_pages_used}/{data.me.quota_pages_limit} وحدة
+          {data.me.quota_pages_used}/{data.me.quota_pages_limit} صفحة
+        </span>
+        <span class="font-mono-data text-xs text-surface-500">
+          {data.me.quota_minutes_used}/{data.me.quota_minutes_limit} دقيقة
         </span>
         <button
           onclick={signOut}

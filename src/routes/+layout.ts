@@ -8,6 +8,8 @@ interface Me {
 	is_admin: boolean;
 	quota_pages_limit: number;
 	quota_pages_used: number;
+	quota_minutes_limit: number;
+	quota_minutes_used: number;
 }
 
 export const load: LayoutLoad = async ({ url }) => {

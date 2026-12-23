@@ -169,6 +169,54 @@ describe("job routes", () => {
 		expect(requests).toEqual([]);
 	});
 
+	it("rejects audio until an admin grants minutes", async () => {
+		const env = createTestEnv();
+		await seedUser(env, { quota_minutes_limit: 0 });
+		await seedUser(env, { id: "admin-1", is_admin: 1 });
+		const auth = await seedSession(env, "user-1");
+		const admin = await seedSession(env, "admin-1");
+
+		const refused = await postAudio(env, auth, HASH);
+
+		expect(refused.status).toBe(402);
+		expect(await jobs(env)).toEqual([]);
+
+		await send(env, "/admin/api/users/user-1/quota", {
+			method: "POST",
+			headers: admin,
+			body: JSON.stringify({ quota_minutes_limit: 10 }),
+		});
+		const accepted = await postAudio(env, auth, HASH);
+
+		expect(accepted.status).toBe(201);
+		expect(await jobs(env)).toEqual([
+			expect.objectContaining({ status: "uploading", modality: "audio" }),
+		]);
+	});
+
+	it("signs an ogg upload and stores it under an .ogg key", async () => {
+		const env = createTestEnv();
+		await seedUser(env);
+		const auth = await seedSession(env, "user-1");
+
+		const res = await send(env, "/jobs/audio-upload", {
+			method: "POST",
+			headers: auth,
+			body: JSON.stringify({
+				sha256: HASH,
+				filename: "lesson.ogg",
+				contentType: "audio/ogg",
+			}),
+		});
+
+		expect(res.status).toBe(201);
+		const { uploadUrl } = (await res.json()) as { uploadUrl: string };
+		expect(new URL(uploadUrl).pathname).toContain(`uploads/user-1/${HASH}.ogg`);
+		expect(await selectAll(env, "SELECT file_key FROM jobs")).toEqual([
+			{ file_key: `uploads/user-1/${HASH}.ogg` },
+		]);
+	});
+
 	it("returns 404 for another user's job", async () => {
 		const env = createTestEnv();
 		await seedUser(env);

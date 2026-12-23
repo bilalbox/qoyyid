@@ -40,5 +40,6 @@
 	// Secrets: set via `npx wrangler secret put <NAME>`, or bulk-upload from
 	// .env with `wrangler deploy --secrets-file=.env` (see .env.example).
 	//   MISTRAL_API_KEY, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, ADMIN_EMAILS,
-	//   TURNSTILE_SECRET_KEY, FCM_SERVICE_ACCOUNT_JSON
+	//   TURNSTILE_SECRET_KEY, FCM_SERVICE_ACCOUNT_JSON, CLOUDFLARE_ACCOUNT_ID,
+	//   R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY
 }

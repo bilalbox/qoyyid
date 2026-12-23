@@ -301,6 +301,7 @@ export async function handleCreateAudioUpload(
 		"audio/x-m4a": "m4a",
 		"audio/mp4": "m4a",
 		"audio/flac": "flac",
+		"audio/ogg": "ogg",
 	};
 	const extension = extensionByContentType[contentType];
 	if (!extension) {

@@ -1,4 +1,5 @@
 import { sha256Hex } from "../hash";
+import { resolveUploadType } from "./file-type";
 
 export interface Job {
 	id: string;
@@ -50,13 +51,15 @@ async function throwOnError(res: Response): Promise<void> {
 }
 
 export async function uploadJob(file: File): Promise<{ job_id: string }> {
-	if (file.type === "application/pdf") {
+	const type = resolveUploadType(file);
+	if (!type) throw new Error(`نوع الملف غير مدعوم: ${file.name}`);
+	if (type === "application/pdf") {
 		const form = new FormData();
 		form.append("file", file);
 		const res = await apiFetch("/jobs", { method: "POST", body: form });
 		await throwOnError(res);
 		return res.json() as Promise<{ job_id: string }>;
-	} else if (file.type.startsWith("audio/")) {
+	} else {
 		const sha256 = await sha256Hex(await file.arrayBuffer());
 		const res = await apiFetch("/jobs/audio-upload", {
 			method: "POST",
@@ -64,7 +67,7 @@ export async function uploadJob(file: File): Promise<{ job_id: string }> {
 			body: JSON.stringify({
 				sha256,
 				filename: file.name,
-				contentType: file.type,
+				contentType: type,
 			}),
 		});
 		await throwOnError(res);
@@ -77,7 +80,7 @@ export async function uploadJob(file: File): Promise<{ job_id: string }> {
 		if (!data.deduplicated && data.uploadUrl) {
 			const putRes = await fetch(data.uploadUrl, {
 				method: "PUT",
-				headers: { "Content-Type": file.type },
+				headers: { "Content-Type": type },
 				body: file,
 			});
 			if (!putRes.ok)
@@ -90,7 +93,5 @@ export async function uploadJob(file: File): Promise<{ job_id: string }> {
 				throw new Error(`failed to start audio job: ${startRes.status}`);
 		}
 		return { job_id: data.job_id };
-	} else {
-		throw new Error(`Unsupported file type: ${file.type}`);
 	}
 }

@@ -56,13 +56,13 @@ export async function listUsers(): Promise<AdminUser[]> {
 
 export async function setUserQuota(
 	id: string,
-	quota_pages_limit: number,
+	quota: Partial<Pick<AdminUser, "quota_pages_limit" | "quota_minutes_limit">>,
 ): Promise<void> {
 	await unwrap(
 		await apiFetch(`/admin/api/users/${id}/quota`, {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify({ quota_pages_limit }),
+			body: JSON.stringify(quota),
 		}),
 		"update quota",
 	);

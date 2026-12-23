@@ -67,11 +67,11 @@ function updatedAgo(iso: string): string {
           {fileName ?? "أسقط ملف PDF أو ملف صوتي هنا، أو انقر للتصفح"}
         </span>
         <span class="text-sm text-surface-500">
-          صفحات PDF الممسوحة ضوئياً أو ملفات صوتية (mp3, wav, m4a, flac).
+          صفحات PDF الممسوحة ضوئياً أو ملفات صوتية (mp3, wav, m4a, flac, ogg).
         </span>
         <input
           type="file"
-          accept="application/pdf,audio/mpeg,audio/wav,audio/x-m4a,audio/mp4,audio/flac"
+          accept="application/pdf,audio/mpeg,audio/wav,audio/x-m4a,audio/mp4,audio/flac,audio/ogg,.pdf,.mp3,.wav,.m4a,.flac,.ogg,.oga"
           class="sr-only"
           bind:this={fileInput}
           onchange={onFileChange}

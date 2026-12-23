@@ -37,21 +37,28 @@ admin.get("/admin/api/users", async (c) => {
 	});
 });
 
+const QUOTA_FIELDS = ["quota_pages_limit", "quota_minutes_limit"] as const;
+
 admin.post("/admin/api/users/:id/quota", async (c) => {
 	const id = c.req.param("id");
-	const body = await c.req
-		.json<{ quota_pages_limit?: number }>()
-		.catch(() => ({}) as { quota_pages_limit?: number });
-	const quota_pages_limit = body.quota_pages_limit;
+	type Body = Partial<Record<(typeof QUOTA_FIELDS)[number], unknown>>;
+	const body = (await c.req.json<Body>().catch(() => null)) ?? {};
+	const fields = QUOTA_FIELDS.filter((field) => body[field] !== undefined);
+	const values = fields.map((field) => body[field] as number);
 	if (
-		!Number.isFinite(quota_pages_limit) ||
-		(quota_pages_limit as number) < 0
+		fields.length === 0 ||
+		!values.every((value) => Number.isSafeInteger(value) && value >= 0)
 	) {
 		return json({ error: "invalid quota" }, 400);
 	}
-	await c.env.DB.prepare("UPDATE users SET quota_pages_limit = ? WHERE id = ?")
-		.bind(quota_pages_limit, id)
+	// Column names come from QUOTA_FIELDS, never from the request.
+	const assignments = fields.map((field) => `${field} = ?`).join(", ");
+	const updated = await c.env.DB.prepare(
+		`UPDATE users SET ${assignments} WHERE id = ?`,
+	)
+		.bind(...values, id)
 		.run();
+	if (updated.meta.changes !== 1) return json({ error: "user not found" }, 404);
 	return json({ success: true });
 });
 

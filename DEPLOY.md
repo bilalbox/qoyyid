@@ -41,6 +41,9 @@ pnpm exec wrangler secret put MISTRAL_API_KEY
 pnpm exec wrangler secret put GOOGLE_CLIENT_ID
 pnpm exec wrangler secret put GOOGLE_CLIENT_SECRET
 pnpm exec wrangler secret put ADMIN_EMAILS   # comma-separated list of admin emails
+pnpm exec wrangler secret put CLOUDFLARE_ACCOUNT_ID  # account that owns the bucket
+pnpm exec wrangler secret put R2_ACCESS_KEY_ID       # R2 API token, for presigned URLs
+pnpm exec wrangler secret put R2_SECRET_ACCESS_KEY   # secret of the same token
 pnpm exec wrangler secret put TURNSTILE_SECRET_KEY
 pnpm exec wrangler secret put FCM_SERVICE_ACCOUNT_JSON
 ```
@@ -52,6 +55,28 @@ pnpm deploy
 ```
 
 Worker URL: `https://qoyyid.23p.dev` (custom domain route, see `wrangler.jsonc`).
+
+5. Set the CORS rule on the `qoyyid-assets` bucket (dashboard > R2 > bucket >
+   Settings > CORS policy). The browser uploads audio straight to R2, so without
+   it those uploads fail:
+
+```json
+[
+	{
+		"AllowedOrigins": ["https://qoyyid.23p.dev", "http://localhost:8787"],
+		"AllowedMethods": ["PUT"],
+		"AllowedHeaders": ["content-type"]
+	}
+]
+```
+
+## Audio uploads
+
+- Local audio uploads need the R2 variables in `.env` and the
+  `http://localhost:8787` origin in the CORS rule, because the browser uploads
+  straight to the real bucket named in `R2_BUCKET_NAME`.
+- New users have a minute quota of 0. An admin must grant minutes (Admin > Users)
+  before a user can upload audio.
 
 ## Admin bootstrap
 

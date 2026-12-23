@@ -144,3 +144,69 @@ describe("admin reproduce-document", () => {
 		expect(await env.BUCKET.head(jobKeys("job-1").document)).toBeNull();
 	});
 });
+
+function setQuota(env: Env, headers: HeadersInit, body: string, id = "user-1") {
+	return worker.fetch(
+		new Request(`http://localhost/admin/api/users/${id}/quota`, {
+			method: "POST",
+			headers,
+			body,
+		}),
+		env,
+	);
+}
+
+function limits(env: Env) {
+	return selectAll(
+		env,
+		"SELECT quota_pages_limit, quota_minutes_limit FROM users WHERE id = 'user-1'",
+	);
+}
+
+describe("admin quota", () => {
+	it.each([
+		[{ quota_pages_limit: 7 }, 7, 100],
+		[{ quota_minutes_limit: 8 }, 100, 8],
+		[{ quota_pages_limit: 0, quota_minutes_limit: 9 }, 0, 9],
+	])("updates only the supplied fields of %j", async (body, pages, minutes) => {
+		const { env, admin } = await setup();
+
+		const res = await setQuota(env, admin, JSON.stringify(body));
+
+		expect(res.status).toBe(200);
+		expect(await limits(env)).toEqual([
+			{ quota_pages_limit: pages, quota_minutes_limit: minutes },
+		]);
+	});
+
+	it.each([
+		["a fraction", '{"quota_pages_limit":1.5}'],
+		["a negative", '{"quota_minutes_limit":-1}'],
+		["a string", '{"quota_pages_limit":"5"}'],
+		["null", '{"quota_pages_limit":null}'],
+		[
+			"one bad field of two",
+			'{"quota_pages_limit":5,"quota_minutes_limit":-1}',
+		],
+		["no fields", "{}"],
+		["a null body", "null"],
+		["no body", ""],
+	])("rejects %s with 400 and changes nothing", async (_name, body) => {
+		const { env, admin } = await setup();
+
+		const res = await setQuota(env, admin, body);
+
+		expect(res.status).toBe(400);
+		expect(await limits(env)).toEqual([
+			{ quota_pages_limit: 100, quota_minutes_limit: 100 },
+		]);
+	});
+
+	it("returns 404 for an unknown user", async () => {
+		const { env, admin } = await setup();
+
+		const res = await setQuota(env, admin, '{"quota_pages_limit":5}', "nobody");
+
+		expect(res.status).toBe(404);
+	});
+});
