@@ -99,21 +99,24 @@ interface JobListRow {
 	created_at: string;
 }
 
-const JOB_LIST_LIMIT = 200;
+const JOBS_PER_PAGE = 25;
 
 admin.get("/admin/api/jobs", async (c) => {
+	const requested = Number(c.req.query("page"));
+	const page = Number.isSafeInteger(requested) && requested > 0 ? requested : 1;
+	// One row more than shown tells whether there is a next page.
 	const { results } = await c.env.DB.prepare(
 		`SELECT jobs.id, users.email as user_email, jobs.title, jobs.status, jobs.error,
             jobs.file_key, jobs.created_at
      FROM jobs JOIN users ON users.id = jobs.user_id
-     ORDER BY jobs.created_at DESC
-     LIMIT ?`,
+     ORDER BY jobs.created_at DESC, jobs.id DESC
+     LIMIT ? OFFSET ?`,
 	)
-		.bind(JOB_LIST_LIMIT)
+		.bind(JOBS_PER_PAGE + 1, (page - 1) * JOBS_PER_PAGE)
 		.all<JobListRow>();
 
 	const jobs = await Promise.all(
-		results.map(async (job) => {
+		results.slice(0, JOBS_PER_PAGE).map(async (job) => {
 			const keys = jobKeys(job.id);
 			const [hasPdf, hasResponse, hasDocument, hasDocx] = await Promise.all([
 				exists(c.env.BUCKET, job.file_key),
@@ -138,7 +141,7 @@ admin.get("/admin/api/jobs", async (c) => {
 		}),
 	);
 
-	return json({ jobs });
+	return json({ jobs, page, has_more: results.length > JOBS_PER_PAGE });
 });
 
 async function requireJobRow(

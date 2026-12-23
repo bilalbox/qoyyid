@@ -75,11 +75,16 @@ export async function createInvite(email: string): Promise<void> {
 	);
 }
 
-export async function listAdminJobs(): Promise<AdminJob[]> {
-	const { jobs } = await unwrap<{ jobs: AdminJob[] }>(
-		await apiFetch("/admin/api/jobs"),
+export interface AdminJobPage {
+	jobs: AdminJob[];
+	page: number;
+	has_more: boolean;
+}
+
+export async function listAdminJobs(page: string): Promise<AdminJobPage> {
+	return unwrap<AdminJobPage>(
+		await apiFetch(`/admin/api/jobs?${new URLSearchParams({ page })}`),
 	);
-	return jobs;
 }
 
 export async function reproduceDocument(id: string): Promise<void> {

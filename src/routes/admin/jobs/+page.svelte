@@ -112,9 +112,27 @@ async function run(action: "document" | "docx", job: AdminJob) {
         </tr>
       {:else}
         <tr>
-          <td colspan="6" class="px-4 py-6 text-center text-surface-500">لا توجد طلبات حتى الآن.</td>
+          <td colspan="6" class="px-4 py-6 text-center text-surface-500">
+            {data.page === 1 ? "لا توجد طلبات حتى الآن." : "لا توجد طلبات في هذه الصفحة."}
+          </td>
         </tr>
       {/each}
     </tbody>
   </table>
 </div>
+
+{#if data.page > 1 || data.has_more}
+  <nav class="mt-6 flex items-center justify-center gap-6 text-sm" aria-label="صفحات الطلبات">
+    {#if data.page > 1}
+      <a href="/admin/jobs?page={data.page - 1}" class="text-primary-300 hover:underline">السابق</a>
+    {:else}
+      <span class="text-surface-600">السابق</span>
+    {/if}
+    <span class="font-mono-data text-xs text-surface-500">صفحة {data.page}</span>
+    {#if data.has_more}
+      <a href="/admin/jobs?page={data.page + 1}" class="text-primary-300 hover:underline">التالي</a>
+    {:else}
+      <span class="text-surface-600">التالي</span>
+    {/if}
+  </nav>
+{/if}

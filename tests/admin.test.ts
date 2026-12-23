@@ -210,3 +210,66 @@ describe("admin quota", () => {
 		expect(res.status).toBe(404);
 	});
 });
+
+describe("admin job list", () => {
+	/** 30 jobs that all share one created_at. */
+	async function setupJobs() {
+		const env = createTestEnv();
+		await seedUser(env, { id: "admin-1", is_admin: 1 });
+		await seedUser(env);
+		const ids = Array.from(
+			{ length: 30 },
+			(_, i) => `job-${String(i).padStart(2, "0")}`,
+		);
+		for (const id of ids) await seedJob(env, { id, sha256: id });
+		await env.DB.prepare(
+			"UPDATE jobs SET created_at = '2026-12-24 05:00:00'",
+		).run();
+		return { env, ids, admin: await seedSession(env, "admin-1") };
+	}
+
+	async function list(env: Env, headers: HeadersInit, query = "") {
+		const res = await worker.fetch(
+			new Request(`http://localhost/admin/api/jobs${query}`, { headers }),
+			env,
+		);
+		return (await res.json()) as {
+			jobs: { id: string }[];
+			page: number;
+			has_more: boolean;
+		};
+	}
+
+	it("splits 30 jobs into pages of 25 and 5 without overlap", async () => {
+		const { env, ids, admin } = await setupJobs();
+
+		const first = await list(env, admin, "?page=1");
+		const second = await list(env, admin, "?page=2");
+
+		expect(first).toMatchObject({ page: 1, has_more: true });
+		expect(second).toMatchObject({ page: 2, has_more: false });
+		expect(first.jobs).toHaveLength(25);
+		expect(second.jobs).toHaveLength(5);
+		expect([...first.jobs, ...second.jobs].map((job) => job.id)).toEqual(
+			ids.toReversed(),
+		);
+	});
+
+	it("checks storage only for the jobs on the page", async () => {
+		const { env, admin } = await setupJobs();
+		const head = vi.spyOn(env.BUCKET, "head");
+
+		await list(env, admin);
+
+		expect(head).toHaveBeenCalledTimes(100);
+	});
+
+	it.each(["", "?page=0", "?page=-2", "?page=1.5", "?page=two", "?page=1e400"])(
+		"reads %j as page 1",
+		async (query) => {
+			const { env, admin } = await setupJobs();
+
+			expect(await list(env, admin, query)).toMatchObject({ page: 1 });
+		},
+	);
+});
