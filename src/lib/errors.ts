@@ -1,8 +1,8 @@
 // The server's `error` strings are stable keys, never shown as they are.
 const messages: Record<string, string> = {
-	"expected multipart/form-data with file field": "لم يُرسل الملف بشكل صحيح.",
-	"missing file field": "لم يُرفق أي ملف.",
-	"empty file": "الملف فارغ.",
+	"file too large": "الملف أكبر من الحد المسموح (50 ميغابايت).",
+	"not a pdf": "الملف ليس ملف PDF صالحاً.",
+	"missing sha256 or filename": "بيانات الرفع ناقصة.",
 	"quota exceeded": "استنفدت حصتك. تواصل مع المسؤول لزيادتها.",
 	"too many jobs in progress":
 		"لديك طلبات كثيرة قيد المعالجة. انتظر اكتمال أحدها ثم حاول مرة أخرى.",

@@ -36,6 +36,35 @@
 	],
 	"triggers": {
 		"crons": ["*/5 * * * *"]
+	},
+	// Local development (`pnpm dev`). The browser uploads straight to the real R2
+	// service, so the Worker reads a real bucket too, kept apart from production.
+	"env": {
+		"dev": {
+			// Inherited from above unless emptied: dev must never claim the
+			// production domain or run its cron.
+			"routes": [],
+			"triggers": { "crons": [] },
+			// Bindings and vars are not inherited.
+			"r2_buckets": [
+				{
+					"binding": "BUCKET",
+					"bucket_name": "qoyyid-assets-dev",
+					"remote": true
+				}
+			],
+			"vars": {
+				"R2_BUCKET_NAME": "qoyyid-assets-dev"
+			},
+			"d1_databases": [
+				{
+					"binding": "DB",
+					"database_name": "qoyyid-jobs",
+					"database_id": "ecd441ba-d9e8-4fe0-ad08-58c3e68ae8da",
+					"migrations_dir": "migrations"
+				}
+			]
+		}
 	}
 	// Secrets: set via `npx wrangler secret put <NAME>`, or bulk-upload from
 	// .env with `wrangler deploy --secrets-file=.env` (see .env.example).

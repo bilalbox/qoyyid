@@ -11,6 +11,19 @@ const MISTRAL_API = "https://api.mistral.ai/v1";
 const OCR_MODEL = "mistral-ocr-latest";
 const AUDIO_MODEL = "voxtral-mini-latest";
 
+// A signed URL grants access to the file, and Mistral may quote one back in an
+// error, which ends up in logs and in the job's `error`. The pattern stops short
+// of an escaped quote, so redacted JSON still parses.
+const URL_CHAR = String.raw`(?:[^\s"'<>\\]|\\(?!["']))`;
+const SIGNED_URL = new RegExp(
+	String.raw`https?:(?:\\?/){2}${URL_CHAR}*X-Amz-${URL_CHAR}*`,
+	"gi",
+);
+
+async function redactedText(res: Response): Promise<string> {
+	return (await res.text()).replace(SIGNED_URL, "[signed url]");
+}
+
 function authHeaders(env: Env): Record<string, string> {
 	return { Authorization: `Bearer ${env.MISTRAL_API_KEY}` };
 }
@@ -25,22 +38,21 @@ async function mistralJson<T>(
 		headers: { ...authHeaders(env), ...(init.headers ?? {}) },
 	});
 	if (!res.ok) {
-		const detail = await res.text().catch(() => "");
+		const detail = await redactedText(res).catch(() => "");
 		throw new Error(
 			`Mistral API ${init.method ?? "GET"} ${path}: HTTP ${res.status}: ${detail}`,
 		);
 	}
-	return res.json() as Promise<T>;
+	return JSON.parse(await redactedText(res)) as T;
 }
 
-export async function uploadFileToMistral(
+async function uploadBatchInput(
 	env: Env,
 	bytes: ArrayBuffer,
 	filename: string,
-	purpose: "ocr" | "batch",
 ): Promise<string> {
 	const form = new FormData();
-	form.append("purpose", purpose);
+	form.append("purpose", "batch");
 	form.append("file", new Blob([bytes]), filename);
 	const result = await mistralJson<{ id: string }>(env, "/files", {
 		method: "POST",
@@ -50,22 +62,30 @@ export async function uploadFileToMistral(
 }
 
 /**
- * Wraps the PDF file_id in a single-line JSONL batch input, uploads it, and
- * submits a batch OCR job referencing it. Returns the batch job id.
+ * Wraps a reference to the PDF in a single-line JSONL batch input, uploads it,
+ * and submits a batch OCR job for it. Returns the batch job id.
  *
- * Confirmed against a real batch run (2026-07-01): `{ type: "file", file_id }`
- * is the correct document reference shape for a Files-API-uploaded PDF.
+ * Mistral fetches the PDF from a signed URL (`document_url`, per the OCR docs;
+ * not yet run live in a batch). Jobs from before that carry a Files API id, for
+ * which `{ type: "file", file_id }` was confirmed against a real run
+ * (2026-07-01).
  */
 export async function submitBatchOcrJob(
 	env: Env,
 	jobId: string,
-	pdfFileId: string,
+	pdf: { file_key: string; mistral_file_id: string | null },
 ): Promise<string> {
+	const document = pdf.mistral_file_id
+		? { type: "file", file_id: pdf.mistral_file_id }
+		: {
+				type: "document_url",
+				document_url: await generatePresignedGetUrl(env, pdf.file_key),
+			};
 	const batchLine = {
 		custom_id: jobId,
 		body: {
 			model: OCR_MODEL,
-			document: { type: "file", file_id: pdfFileId },
+			document,
 			// Structural metadata (confirmed against a real sync /v1/ocr run,
 			// 2026-07-03, fixtures/mistral/ocr-blocks-page.json): typed blocks with
 			// pixel bboxes, and header/footer text *removed from markdown* into the
@@ -78,11 +98,10 @@ export async function submitBatchOcrJob(
 		},
 	};
 	const jsonl = `${JSON.stringify(batchLine)}\n`;
-	const jsonlFileId = await uploadFileToMistral(
+	const jsonlFileId = await uploadBatchInput(
 		env,
 		new TextEncoder().encode(jsonl).buffer as ArrayBuffer,
 		`${jobId}.jsonl`,
-		"batch",
 	);
 
 	const job = await mistralJson<{ id: string }>(env, "/batch/jobs", {
@@ -117,11 +136,10 @@ export async function submitBatchAudioJob(
 		},
 	};
 	const jsonl = `${JSON.stringify(batchLine)}\n`;
-	const jsonlFileId = await uploadFileToMistral(
+	const jsonlFileId = await uploadBatchInput(
 		env,
 		new TextEncoder().encode(jsonl).buffer as ArrayBuffer,
 		`${jobId}.jsonl`,
-		"batch",
 	);
 
 	const job = await mistralJson<{ id: string }>(env, "/batch/jobs", {
@@ -243,7 +261,7 @@ export async function fetchBatchResult(
 		headers: authHeaders(env),
 	});
 	if (!res.ok) {
-		const detail = await res.text().catch(() => "");
+		const detail = await redactedText(res).catch(() => "");
 		throw new Error(
 			`Mistral API GET /files/${outputFileId}/content: HTTP ${res.status}: ${detail}`,
 		);
@@ -277,12 +295,12 @@ export async function fetchBatchErrors(
 		headers: authHeaders(env),
 	});
 	if (!res.ok) {
-		const detail = await res.text().catch(() => "");
+		const detail = await redactedText(res).catch(() => "");
 		throw new Error(
 			`Mistral API GET /files/${errorFileId}/content: HTTP ${res.status}: ${detail}`,
 		);
 	}
-	const text = await res.text();
+	const text = await redactedText(res);
 	return text
 		.split("\n")
 		.filter((line) => line.trim())

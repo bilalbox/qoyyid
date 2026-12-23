@@ -103,7 +103,7 @@ function refuseStrayFile(e: DragEvent) {
           {selectedFile?.name ?? "أسقط ملف PDF أو ملف صوتي هنا، أو انقر للتصفح"}
         </span>
         <span class="text-sm text-surface-500">
-          صفحات PDF الممسوحة ضوئياً أو ملفات صوتية (mp3, wav, m4a, flac, ogg).
+          صفحات PDF الممسوحة ضوئياً (حتى 50 ميغابايت) أو ملفات صوتية (mp3, wav, m4a, flac, ogg).
         </span>
         <input
           type="file"

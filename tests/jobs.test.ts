@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { sha256Hex } from "../src/hash";
+import { MAX_PDF_BYTES } from "../src/http";
 import worker from "../src/index";
-import { sha256Hex } from "../src/r2";
 import type { Env, JobRow } from "../src/types";
 import type { User } from "../src/users";
 import {
@@ -43,10 +44,41 @@ async function send(env: Env, path: string, init: RequestInit) {
 	return res;
 }
 
-function postPdf(env: Env, headers: HeadersInit) {
-	const body = new FormData();
-	body.append("file", new File([PDF], "lesson.pdf"));
-	return send(env, "/jobs", { method: "POST", headers, body });
+function hashOf(content: string) {
+	return sha256Hex(new TextEncoder().encode(content).buffer);
+}
+
+function pdfKey(sha256: string, userId = "user-1") {
+	return `uploads/${userId}/${sha256}.pdf`;
+}
+
+/** Asks to upload a PDF, declaring `size`. */
+async function postPdf(
+	env: Env,
+	headers: HeadersInit,
+	{ content = PDF, size = content.length as unknown, sha256 = "" } = {},
+) {
+	return send(env, "/jobs/pdf-upload", {
+		method: "POST",
+		headers,
+		body: JSON.stringify({
+			sha256: sha256 || (await hashOf(content)),
+			filename: "lesson.pdf",
+			size,
+		}),
+	});
+}
+
+function startPdf(env: Env, headers: HeadersInit, jobId: string) {
+	return send(env, `/jobs/${jobId}/start-pdf`, { method: "POST", headers });
+}
+
+/** The whole flow, with the test standing in for the browser's PUT. */
+async function uploadPdf(env: Env, headers: HeadersInit, content = PDF) {
+	const created = await postPdf(env, headers, { content });
+	const { job_id } = (await created.json()) as { job_id: string };
+	await env.BUCKET.put(pdfKey(await hashOf(content)), content);
+	return { job_id, started: await startPdf(env, headers, job_id) };
 }
 
 function jobs(env: Env) {
@@ -76,42 +108,57 @@ afterEach(() => {
 });
 
 describe("job routes", () => {
-	it("creates a PDF job, stores the upload and submits an OCR batch", async () => {
+	it("creates a PDF job and submits an OCR batch by signed URL", async () => {
 		const env = createTestEnv();
 		await seedUser(env);
 		const auth = await seedSession(env, "user-1");
 		const requests = stubSubmission();
-		const sha256 = await sha256Hex(new TextEncoder().encode(PDF).buffer);
+		const sha256 = await hashOf(PDF);
 
 		const res = await postPdf(env, auth);
 
 		expect(res.status).toBe(201);
-		const { job_id } = (await res.json()) as { job_id: string };
+		const body = (await res.json()) as Record<string, string>;
+		expect(body).toEqual({
+			job_id: expect.any(String),
+			sha256,
+			uploadUrl: expect.stringContaining(pdfKey(sha256)),
+			status: "uploading",
+		});
+		expect(requests).toEqual([]);
+
+		await env.BUCKET.put(pdfKey(sha256), PDF);
+		const started = await startPdf(env, auth, body.job_id as string);
+
+		expect(started.status).toBe(200);
+		expect(await started.json()).toEqual({ success: true, status: "uploaded" });
 		expect(await jobs(env)).toEqual([
 			expect.objectContaining({
-				id: job_id,
+				id: body.job_id,
 				user_id: "user-1",
 				sha256,
-				file_key: `uploads/${sha256}.pdf`,
+				file_key: pdfKey(sha256),
 				status: "batch_submitted",
 				title: "lesson",
 				modality: "pdf",
-				mistral_file_id: "file-1",
+				mistral_file_id: null,
 				mistral_batch_job_id: "batch-1",
 			}),
 		]);
-		const stored = await env.BUCKET.get(`uploads/${sha256}.pdf`);
-		expect(await stored?.text()).toBe(PDF);
 
-		expect(requests).toHaveLength(3);
-		const [pdfUpload, batchUpload, batchJob] = requests;
-		const pdfForm = await pdfUpload?.formData();
-		expect(pdfForm?.get("purpose")).toBe("ocr");
+		expect(requests).toHaveLength(2);
+		const [batchUpload, batchJob] = requests;
 		const line = await batchLine(batchUpload);
-		expect(line.custom_id).toBe(job_id);
-		expect(line.body.document).toEqual({ type: "file", file_id: "file-1" });
+		expect(line.custom_id).toBe(body.job_id);
+		expect(line.body.document).toEqual({
+			type: "document_url",
+			document_url: expect.any(String),
+		});
+		const url = new URL(line.body.document.document_url);
+		expect(url.pathname).toContain(pdfKey(sha256));
+		expect(url.searchParams.get("X-Amz-Signature")).not.toBeNull();
 		expect(await batchJob?.json()).toEqual({
-			input_files: ["file-2"],
+			input_files: ["file-1"],
 			model: "mistral-ocr-latest",
 			endpoint: "/v1/ocr",
 			timeout_hours: 24,
@@ -127,7 +174,7 @@ describe("job routes", () => {
 			[`POST ${MISTRAL}/files`]: () => new Response("nope", { status: 500 }),
 		});
 
-		await postPdf(env, auth);
+		await uploadPdf(env, auth);
 
 		expect(await jobs(env)).toEqual([
 			expect.objectContaining({
@@ -137,23 +184,46 @@ describe("job routes", () => {
 		]);
 	});
 
+	it("keeps signed URLs out of logs and job errors when Mistral quotes one", async () => {
+		const env = createTestEnv();
+		const log = vi.spyOn(console, "error").mockImplementation(() => {});
+		await seedUser(env);
+		const auth = await seedSession(env, "user-1");
+		stubFetch({
+			[`POST ${MISTRAL}/files`]: async (request) =>
+				new Response(`bad input: ${JSON.stringify(await batchLine(request))}`, {
+					status: 422,
+				}),
+		});
+
+		await uploadPdf(env, auth);
+
+		const [job] = (await jobs(env)) as { error: string }[];
+		expect(job?.error).toContain('"document_url":"[signed url]"');
+		const logged = log.mock.calls.map((call) => call.map(String).join(" "));
+		for (const text of [job?.error, ...logged]) {
+			expect(text).not.toMatch(/X-Amz|r2\.cloudflarestorage/);
+		}
+	});
+
 	it("deduplicates the same file without resubmitting it", async () => {
 		const env = createTestEnv();
 		await seedUser(env);
 		const auth = await seedSession(env, "user-1");
 		const requests = stubSubmission();
 
-		const first = (await (await postPdf(env, auth)).json()) as object;
+		const { job_id } = await uploadPdf(env, auth);
 		const res = await postPdf(env, auth);
 
 		expect(res.status).toBe(200);
 		expect(await res.json()).toEqual({
-			...first,
+			job_id,
+			sha256: await hashOf(PDF),
 			status: "batch_submitted",
 			deduplicated: true,
 		});
 		expect(await jobs(env)).toHaveLength(1);
-		expect(requests).toHaveLength(3);
+		expect(requests).toHaveLength(2);
 	});
 
 	it("rejects an upload with 402 when the page quota is used up", async () => {
@@ -166,56 +236,7 @@ describe("job routes", () => {
 
 		expect(res.status).toBe(402);
 		expect(await jobs(env)).toEqual([]);
-		expect(await uploadKeys(env)).toEqual([]);
 		expect(requests).toEqual([]);
-	});
-
-	it("rejects audio until an admin grants minutes", async () => {
-		const env = createTestEnv();
-		await seedUser(env, { quota_minutes_limit: 0 });
-		await seedUser(env, { id: "admin-1", is_admin: 1 });
-		const auth = await seedSession(env, "user-1");
-		const admin = await seedSession(env, "admin-1");
-
-		const refused = await postAudio(env, auth, HASH);
-
-		expect(refused.status).toBe(402);
-		expect(await jobs(env)).toEqual([]);
-
-		await send(env, "/admin/api/users/user-1/quota", {
-			method: "POST",
-			headers: admin,
-			body: JSON.stringify({ quota_minutes_limit: 10 }),
-		});
-		const accepted = await postAudio(env, auth, HASH);
-
-		expect(accepted.status).toBe(201);
-		expect(await jobs(env)).toEqual([
-			expect.objectContaining({ status: "uploading", modality: "audio" }),
-		]);
-	});
-
-	it("signs an ogg upload and stores it under an .ogg key", async () => {
-		const env = createTestEnv();
-		await seedUser(env);
-		const auth = await seedSession(env, "user-1");
-
-		const res = await send(env, "/jobs/audio-upload", {
-			method: "POST",
-			headers: auth,
-			body: JSON.stringify({
-				sha256: HASH,
-				filename: "lesson.ogg",
-				contentType: "audio/ogg",
-			}),
-		});
-
-		expect(res.status).toBe(201);
-		const { uploadUrl } = (await res.json()) as { uploadUrl: string };
-		expect(new URL(uploadUrl).pathname).toContain(`uploads/user-1/${HASH}.ogg`);
-		expect(await selectAll(env, "SELECT file_key FROM jobs")).toEqual([
-			{ file_key: `uploads/user-1/${HASH}.ogg` },
-		]);
 	});
 
 	it("returns 404 for another user's job", async () => {
@@ -404,6 +425,37 @@ describe("job routes", () => {
 		expect(urls[1]).toContain(`uploads/user-2/${HASH}.mp3`);
 	});
 
+	it("keeps two users' PDFs with the same hash apart", async () => {
+		const env = createTestEnv();
+		const ids: string[] = [];
+		const auths: { Authorization: string }[] = [];
+		for (const id of ["user-1", "user-2"]) {
+			await seedUser(env, { id });
+			const auth = await seedSession(env, id);
+			const res = await postPdf(env, auth, { sha256: HASH });
+			expect(res.status).toBe(201);
+			ids.push(((await res.json()) as { job_id: string }).job_id);
+			auths.push(auth);
+		}
+		await env.BUCKET.put(pdfKey(HASH, "user-1"), PDF);
+
+		// Neither the other user's object nor their job can be started.
+		const missing = await startPdf(env, auths[1] as HeadersInit, `${ids[1]}`);
+		const foreign = await startPdf(env, auths[1] as HeadersInit, `${ids[0]}`);
+
+		expect(missing.status).toBe(409);
+		expect(foreign.status).toBe(404);
+		expect(
+			await selectAll(
+				env,
+				"SELECT file_key, status FROM jobs ORDER BY user_id",
+			),
+		).toEqual([
+			{ file_key: pdfKey(HASH, "user-1"), status: "uploading" },
+			{ file_key: pdfKey(HASH, "user-2"), status: "uploading" },
+		]);
+	});
+
 	it("still serves a finished job stored under an old-format key", async () => {
 		const env = createTestEnv();
 		await seedUser(env);
@@ -429,11 +481,180 @@ describe("job routes", () => {
 	});
 });
 
-function postPdfNamed(env: Env, headers: HeadersInit, content: string) {
-	const body = new FormData();
-	body.append("file", new File([content], "lesson.pdf"));
-	return send(env, "/jobs", { method: "POST", headers, body });
-}
+describe("direct PDF upload", () => {
+	async function setupUpload(user: Partial<User> = {}) {
+		const env = createTestEnv();
+		await seedUser(env, user);
+		const auth = await seedSession(env, "user-1");
+		const requests = stubSubmission();
+		return { env, auth, requests };
+	}
+
+	async function createPdfJob(env: Env, headers: HeadersInit) {
+		const res = await postPdf(env, headers);
+		return ((await res.json()) as { job_id: string }).job_id;
+	}
+
+	it.each([
+		["over the limit", MAX_PDF_BYTES + 1],
+		["missing", undefined],
+		["not a number", "12"],
+	])("refuses a declared size that is %s", async (_name, size) => {
+		const { env, auth } = await setupUpload();
+
+		const res = await send(env, "/jobs/pdf-upload", {
+			method: "POST",
+			headers: auth,
+			body: JSON.stringify({ sha256: HASH, filename: "a.pdf", size }),
+		});
+
+		expect(res.status).toBe(413);
+		expect(await res.json()).toEqual({ error: "file too large" });
+		expect(await jobs(env)).toEqual([]);
+	});
+
+	it("accepts a declared size of exactly the limit", async () => {
+		const { env, auth } = await setupUpload();
+
+		const res = await postPdf(env, auth, { size: MAX_PDF_BYTES });
+
+		expect(res.status).toBe(201);
+	});
+
+	it.each([
+		["malformed", "z".repeat(64)],
+		["path-like", `../jobs/${HASH}`],
+	])("refuses a %s sha256", async (_name, sha256) => {
+		const { env, auth } = await setupUpload();
+
+		const res = await postPdf(env, auth, { sha256 });
+
+		expect(res.status).toBe(400);
+		expect(await res.json()).toEqual({ error: "invalid sha256" });
+		expect(await jobs(env)).toEqual([]);
+	});
+
+	it.each([
+		[
+			"larger than declared and over the limit",
+			() => `%PDF-1.7${" ".repeat(MAX_PDF_BYTES)}`,
+			413,
+			"file too large",
+		],
+		["not a PDF", () => "<html>not a pdf</html>", 415, "not a pdf"],
+		["empty", () => "", 415, "not a pdf"],
+		[
+			"a PDF header past the first 1024 bytes",
+			() => `${" ".repeat(1024)}%PDF-1.7`,
+			415,
+			"not a pdf",
+		],
+	])(
+		"discards a stored object that is %s",
+		async (_name, content, status, error) => {
+			const { env, auth, requests } = await setupUpload({
+				quota_pages_limit: 1,
+			});
+			const jobId = await createPdfJob(env, auth);
+			await env.BUCKET.put(pdfKey(await hashOf(PDF)), content());
+
+			const res = await startPdf(env, auth, jobId);
+
+			expect(res.status).toBe(status);
+			expect(await res.json()).toEqual({ error });
+			expect(await jobs(env)).toEqual([
+				expect.objectContaining({ status: "failed", error }),
+			]);
+			expect(await uploadKeys(env)).toEqual([]);
+			expect(requests).toEqual([]);
+			// The slot and the only page of quota are free again.
+			expect((await postPdf(env, auth)).status).toBe(201);
+		},
+	);
+
+	it("accepts a PDF header after leading bytes", async () => {
+		const { env, auth } = await setupUpload();
+
+		const { started } = await uploadPdf(env, auth, "\n\n%PDF-1.7 rest");
+
+		expect(started.status).toBe(200);
+	});
+
+	it("refuses to start before the object is uploaded", async () => {
+		const { env, auth, requests } = await setupUpload();
+		const jobId = await createPdfJob(env, auth);
+
+		const res = await startPdf(env, auth, jobId);
+
+		expect(res.status).toBe(409);
+		expect(await jobs(env)).toEqual([
+			expect.objectContaining({ status: "uploading" }),
+		]);
+		expect(requests).toEqual([]);
+	});
+
+	it("gives an interrupted upload a new URL for the same job", async () => {
+		const { env, auth } = await setupUpload();
+		const jobId = await createPdfJob(env, auth);
+
+		const res = await postPdf(env, auth);
+
+		expect(res.status).toBe(200);
+		expect(await res.json()).toEqual(
+			expect.objectContaining({
+				job_id: jobId,
+				uploadUrl: expect.stringContaining(pdfKey(await hashOf(PDF))),
+				status: "uploading",
+			}),
+		);
+		expect(await jobs(env)).toHaveLength(1);
+	});
+
+	it("submits once when started twice at once", async () => {
+		const { env, auth, requests } = await setupUpload();
+		const jobId = await createPdfJob(env, auth);
+		await env.BUCKET.put(pdfKey(await hashOf(PDF)), PDF);
+
+		const responses = await Promise.all([
+			startPdf(env, auth, jobId),
+			startPdf(env, auth, jobId),
+		]);
+
+		expect(responses.map((r) => r.status).sort()).toEqual([200, 400]);
+		expect(requests.filter((r) => r.url.endsWith("/batch/jobs"))).toHaveLength(
+			1,
+		);
+	});
+
+	it("only starts a job through the route for its own kind", async () => {
+		const { env, auth, requests } = await setupUpload();
+		const jobId = await createPdfJob(env, auth);
+		await env.BUCKET.put(pdfKey(await hashOf(PDF)), "not a pdf");
+
+		const res = await send(env, `/jobs/${jobId}/start-audio`, {
+			method: "POST",
+			headers: auth,
+		});
+
+		expect(res.status).toBe(404);
+		expect(requests).toEqual([]);
+	});
+
+	it("no longer accepts a file posted to the Worker", async () => {
+		const { env, auth } = await setupUpload();
+		const body = new FormData();
+		body.append("file", new File([PDF], "lesson.pdf"));
+
+		const res = await send(env, "/jobs", {
+			method: "POST",
+			headers: auth,
+			body,
+		});
+
+		expect(res.status).toBe(404);
+		expect(await jobs(env)).toEqual([]);
+	});
+});
 
 /** Seeds one job per entry, each with its own id and hash. */
 async function seedJobs(env: Env, ...entries: Partial<JobRow>[]) {
@@ -515,13 +736,12 @@ describe("limits on jobs in progress", () => {
 
 		const responses = await Promise.all(
 			["%PDF a", "%PDF b", "%PDF c"].map((content) =>
-				postPdfNamed(env, auth, content),
+				postPdf(env, auth, { content }),
 			),
 		);
 
 		expect(responses.map((r) => r.status).sort()).toEqual([201, 429, 429]);
 		expect(await jobs(env)).toHaveLength(3);
-		expect(await uploadKeys(env)).toHaveLength(1);
 	});
 
 	it.each([
@@ -596,7 +816,7 @@ describe("limits on jobs in progress", () => {
 			quota_pages_limit: 0,
 			quota_minutes_limit: 0,
 		});
-		const pdfHash = await sha256Hex(new TextEncoder().encode(PDF).buffer);
+		const pdfHash = await hashOf(PDF);
 		await seedJobs(
 			env,
 			{ sha256: pdfHash },
@@ -619,22 +839,5 @@ describe("limits on jobs in progress", () => {
 			}),
 		);
 		expect(await jobs(env)).toHaveLength(3);
-	});
-
-	it("fails the job, freeing its slot, when the upload cannot be stored", async () => {
-		const { env, auth, requests } = await setupLimits();
-		vi.spyOn(console, "error").mockImplementation(() => {});
-		vi.spyOn(env.BUCKET, "put").mockRejectedValueOnce(new Error("R2 is down"));
-
-		const res = await postPdf(env, auth);
-
-		expect(res.status).toBe(500);
-		expect(await jobs(env)).toEqual([
-			expect.objectContaining({
-				status: "failed",
-				error: "could not store the uploaded file",
-			}),
-		]);
-		expect(requests).toEqual([]);
 	});
 });

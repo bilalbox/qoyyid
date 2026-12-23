@@ -19,10 +19,10 @@ function serverErrors(file: string): string[] {
 	return [...literals].map((match) => match[1] ?? match[2] ?? "");
 }
 
-/** Arabic, with no Latin words other than product names. */
+/** Arabic, with no Latin words other than product and format names. */
 function expectArabic(message: string) {
 	expect(message).toMatch(/\p{Script=Arabic}/u);
-	expect(message.replaceAll("Mistral", "")).not.toMatch(/[a-z]/i);
+	expect(message.replaceAll(/Mistral|PDF/g, "")).not.toMatch(/[a-z]/i);
 }
 
 afterEach(() => {

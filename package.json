@@ -7,7 +7,7 @@
 		"#lib/*": "./src/lib/*"
 	},
 	"scripts": {
-		"dev": "wrangler dev --port 8787",
+		"dev": "wrangler dev --env dev --port 8787",
 		"build": "vite build",
 		"deploy": "vite build && wrangler deploy",
 		"db:migrate:local": "wrangler d1 migrations apply qoyyid-jobs --local",

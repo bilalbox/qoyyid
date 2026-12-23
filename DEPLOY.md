@@ -2,14 +2,38 @@
 
 ## Local dev
 
-```bash
-pnpm install
-cp .env.example .env   # MISTRAL_API_KEY, GOOGLE_CLIENT_ID/SECRET, ADMIN_EMAILS, …
-pnpm db:migrate:local
-pnpm dev
+Local development uses its own R2 bucket, `qoyyid-assets-dev`, and a local D1
+database. Uploads go from the browser straight to R2, so the Worker has to read the
+same real bucket, and it must never be the production one. One-time setup:
+
+1. Create the bucket `qoyyid-assets-dev` in the Cloudflare dashboard.
+2. Give it this CORS rule (R2 > bucket > Settings > CORS policy):
+
+```json
+[
+	{
+		"AllowedOrigins": ["http://localhost:8787"],
+		"AllowedMethods": ["PUT"],
+		"AllowedHeaders": ["content-type"]
+	}
+]
 ```
 
-`wrangler dev` reads secrets from `.env` (or `-e/--env-file`) automatically.
+3. Give the R2 API token whose keys are in `.env` Object Read & Write access to it.
+4. Run `pnpm exec wrangler login`, which the remote bucket binding needs.
+
+Then:
+
+```bash
+pnpm install
+cp .env.example .env   # MISTRAL_API_KEY, GOOGLE_CLIENT_ID/SECRET, ADMIN_EMAILS, R2 keys, …
+pnpm db:migrate:local
+pnpm dev               # wrangler dev --env dev
+```
+
+`wrangler dev` reads secrets from `.env` (or `-e/--env-file`) automatically. The
+`dev` environment in `wrangler.jsonc` has no custom domain and no cron trigger, so
+jobs are not polled on a schedule locally.
 
 Google OAuth requires `http://localhost:8787/auth/google/callback` registered as an
 authorized redirect URI on the Google OAuth client used for `GOOGLE_CLIENT_ID`.
@@ -57,26 +81,25 @@ pnpm deploy
 Worker URL: `https://qoyyid.23p.dev` (custom domain route, see `wrangler.jsonc`).
 
 5. Set the CORS rule on the `qoyyid-assets` bucket (dashboard > R2 > bucket >
-   Settings > CORS policy). The browser uploads audio straight to R2, so without
-   it those uploads fail:
+   Settings > CORS policy). The browser uploads files straight to R2, so without
+   it uploads fail. Remove `http://localhost:8787` if an earlier setup added it:
 
 ```json
 [
 	{
-		"AllowedOrigins": ["https://qoyyid.23p.dev", "http://localhost:8787"],
+		"AllowedOrigins": ["https://qoyyid.23p.dev"],
 		"AllowedMethods": ["PUT"],
 		"AllowedHeaders": ["content-type"]
 	}
 ]
 ```
 
-## Audio uploads
+## Uploads
 
-- Local audio uploads need the R2 variables in `.env` and the
-  `http://localhost:8787` origin in the CORS rule, because the browser uploads
-  straight to the real bucket named in `R2_BUCKET_NAME`.
-- New users have a minute quota of 0. An admin must grant minutes (Admin > Users)
-  before a user can upload audio.
+- PDFs are limited to 50 MB, checked again on the stored object before the job is
+  submitted.
+- New users have page and minute quotas of 0. An admin must grant them (Admin >
+  Users) before a user can upload.
 
 ## Admin bootstrap
 

@@ -1,4 +1,5 @@
 import { sha256Hex } from "../hash";
+import { MAX_PDF_BYTES } from "../http";
 import { arabicError } from "./errors";
 import { resolveUploadType } from "./file-type";
 
@@ -63,43 +64,42 @@ export async function throwOnError(res: Response): Promise<void> {
 export async function uploadJob(file: File): Promise<{ job_id: string }> {
 	const type = resolveUploadType(file);
 	if (!type) throw new Error(`نوع الملف غير مدعوم: ${file.name}`);
-	if (type === "application/pdf") {
-		const form = new FormData();
-		form.append("file", file);
-		const res = await apiFetch("/jobs", { method: "POST", body: form });
-		await throwOnError(res);
-		return res.json() as Promise<{ job_id: string }>;
-	} else {
-		const sha256 = await sha256Hex(await file.arrayBuffer());
-		const res = await apiFetch("/jobs/audio-upload", {
-			method: "POST",
-			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify({
-				sha256,
-				filename: file.name,
-				contentType: type,
-			}),
-		});
-		await throwOnError(res);
-		const data = (await res.json()) as {
-			job_id: string;
-			uploadUrl?: string;
-			deduplicated?: boolean;
-		};
-
-		if (!data.deduplicated && data.uploadUrl) {
-			const putRes = await send(data.uploadUrl, {
-				method: "PUT",
-				headers: { "Content-Type": type },
-				body: file,
-			});
-			if (!putRes.ok) throw new Error("تعذّر رفع الملف. حاول مرة أخرى.");
-
-			const startRes = await apiFetch(`/jobs/${data.job_id}/start-audio`, {
-				method: "POST",
-			});
-			await throwOnError(startRes);
-		}
-		return { job_id: data.job_id };
+	const isPdf = type === "application/pdf";
+	// Before hashing, which reads the whole file into memory.
+	if (isPdf && file.size > MAX_PDF_BYTES) {
+		throw new Error(arabicError("file too large"));
 	}
+	const kind = isPdf ? "pdf" : "audio";
+
+	const sha256 = await sha256Hex(await file.arrayBuffer());
+	const res = await apiFetch(`/jobs/${kind}-upload`, {
+		method: "POST",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify({
+			sha256,
+			filename: file.name,
+			...(isPdf ? { size: file.size } : { contentType: type }),
+		}),
+	});
+	await throwOnError(res);
+	const data = (await res.json()) as {
+		job_id: string;
+		uploadUrl?: string;
+		deduplicated?: boolean;
+	};
+
+	if (!data.deduplicated && data.uploadUrl) {
+		const putRes = await send(data.uploadUrl, {
+			method: "PUT",
+			headers: { "Content-Type": type },
+			body: file,
+		});
+		if (!putRes.ok) throw new Error("تعذّر رفع الملف. حاول مرة أخرى.");
+
+		const startRes = await apiFetch(`/jobs/${data.job_id}/start-${kind}`, {
+			method: "POST",
+		});
+		await throwOnError(startRes);
+	}
+	return { job_id: data.job_id };
 }

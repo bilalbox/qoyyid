@@ -15,12 +15,8 @@ export function jobKeys(jobId: string) {
 	};
 }
 
-export function uploadFileKey(
-	sha256: string,
-	extension: string = "pdf",
-): string {
-	return `uploads/${sha256}.${extension}`;
-}
+// Mistral refuses larger PDFs. Shared with the client, to refuse before upload.
+export const MAX_PDF_BYTES = 50 * 1024 * 1024;
 
 /**
  * For keys built from a client-supplied hash: scoping by user keeps one user

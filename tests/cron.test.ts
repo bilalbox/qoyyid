@@ -279,17 +279,24 @@ describe("stale job sweep", () => {
 		]);
 	});
 
-	it("resubmits a stale PDF from the bytes in R2", async () => {
+	// Also how a PDF job uploaded before signed URLs, without a file id, recovers.
+	it("resubmits a stale PDF by signed URL, without reading it", async () => {
 		const env = await seedStale(UNSUBMITTED, "20 minutes");
 		await env.BUCKET.put(PDF_KEY, "%PDF stored");
 		const requests = stubResubmission();
+		const read = vi.spyOn(env.BUCKET, "get");
 
 		await runCron(env);
 
+		expect(read).not.toHaveBeenCalled();
 		const form = await requests[0]?.formData();
-		expect(form?.get("purpose")).toBe("ocr");
-		expect(await (form?.get("file") as File | undefined)?.text()).toBe(
-			"%PDF stored",
+		expect(form?.get("purpose")).toBe("batch");
+		const line = JSON.parse(
+			(await (form?.get("file") as File | undefined)?.text()) as string,
+		);
+		expect(line.body.document.type).toBe("document_url");
+		expect(new URL(line.body.document.document_url).pathname).toContain(
+			PDF_KEY,
 		);
 		expect(await jobRow(env)).toEqual([
 			expect.objectContaining({
@@ -437,5 +444,48 @@ describe("overlapping cron runs", () => {
 		expect(await jobRow(env)).toEqual([
 			expect.objectContaining({ status: "done", merge_attempts: 1 }),
 		]);
+	});
+});
+
+describe("signed URLs quoted back by Mistral", () => {
+	const URL_QUOTED =
+		"https://account.r2.cloudflarestorage.com/a.pdf?X-Amz-Date=1\\u0026X-Amz-Signature=deadbeef";
+
+	it.each([
+		[
+			"a per-request error",
+			{ error_file: "err-1" },
+			{
+				[`GET ${MISTRAL}/files/err-1/content`]: () =>
+					new Response(
+						`{"custom_id":"job-1","response":{"status_code":400,"body":"cannot fetch \\"${URL_QUOTED}\\""}}`,
+					),
+			},
+		],
+		[
+			"the batch summary",
+			{ errors: [{ message: `cannot fetch ${URL_QUOTED}`, count: 1 }] },
+			{},
+		],
+	])("are redacted from %s", async (_name, extra, routes) => {
+		const env = createTestEnv();
+		const log = vi.spyOn(console, "error").mockImplementation(() => {});
+		await seedUser(env);
+		await seedJob(env);
+		stubFetch({
+			[`GET ${MISTRAL}/batch/jobs/batch-1`]: batch("batch-1", "SUCCESS", extra),
+			...routes,
+		});
+
+		await runCron(env);
+
+		const [job] = (await jobs(env)) as { status: string; error: string }[];
+		expect(job?.status).toBe("failed");
+		expect(job?.error).toContain("cannot fetch");
+		expect(job?.error).toContain("[signed url]");
+		const logged = log.mock.calls.map((call) => call.map(String).join(" "));
+		for (const text of [job?.error, ...logged]) {
+			expect(text).not.toMatch(/X-Amz|deadbeef|cloudflarestorage/);
+		}
 	});
 });

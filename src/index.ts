@@ -7,12 +7,12 @@ import { pollPendingBatches } from "./cron";
 import { json } from "./http";
 import {
 	handleCreateAudioUpload,
-	handleCreateJob,
+	handleCreatePdfUpload,
 	handleGetDocument,
 	handleGetDocx,
 	handleGetJob,
 	handleListJobs,
-	handleStartAudioJob,
+	handleStartJob,
 } from "./jobs";
 import type { Env } from "./types";
 import type { Session, User } from "./users";
@@ -128,14 +128,29 @@ app.delete("/me/fcm-token", async (c) => {
 	return json({ success: true });
 });
 
-app.post("/jobs", (c) =>
-	handleCreateJob(c.req.raw, c.env, c.executionCtx, c.get("user")),
+app.post("/jobs/pdf-upload", (c) =>
+	handleCreatePdfUpload(c.req.raw, c.env, c.get("user")),
 );
 app.post("/jobs/audio-upload", (c) =>
 	handleCreateAudioUpload(c.req.raw, c.env, c.get("user")),
 );
+app.post("/jobs/:id/start-pdf", (c) =>
+	handleStartJob(
+		c.env,
+		c.executionCtx,
+		c.get("user"),
+		c.req.param("id"),
+		"pdf",
+	),
+);
 app.post("/jobs/:id/start-audio", (c) =>
-	handleStartAudioJob(c.env, c.executionCtx, c.get("user"), c.req.param("id")),
+	handleStartJob(
+		c.env,
+		c.executionCtx,
+		c.get("user"),
+		c.req.param("id"),
+		"audio",
+	),
 );
 app.get("/jobs", (c) => handleListJobs(c.env, c.get("user")));
 // /jobs/:id is also the SvelteKit job-detail page's URL, and run_worker_first

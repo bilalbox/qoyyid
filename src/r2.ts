@@ -1,5 +1,3 @@
-export { sha256Hex } from "./hash";
-
 export async function getBytes(
 	bucket: R2Bucket,
 	key: string,
