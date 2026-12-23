@@ -1,4 +1,4 @@
-import { jobKeys, json, uploadFileKey } from "./http";
+import { jobKeys, json, uploadFileKey, userUploadKey } from "./http";
 import { markJobFailed } from "./merge";
 import {
 	submitBatchAudioJob,
@@ -290,6 +290,10 @@ export async function handleCreateAudioUpload(
 	if (!sha256 || !filename || !contentType) {
 		return json({ error: "missing sha256, filename, or contentType" }, 400);
 	}
+	// It becomes part of a storage key, and the URL signed for it allows writes.
+	if (typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256)) {
+		return json({ error: "invalid sha256" }, 400);
+	}
 
 	const extensionByContentType: Record<string, string> = {
 		"audio/mpeg": "mp3",
@@ -303,7 +307,7 @@ export async function handleCreateAudioUpload(
 		return json({ error: `unsupported content type: ${contentType}` }, 400);
 	}
 
-	const fileKey = uploadFileKey(sha256, extension);
+	const fileKey = userUploadKey(user.id, sha256, extension);
 	const existing = await findExistingJob(env, sha256, user.id, "audio");
 
 	if (existing?.status === "uploading") {

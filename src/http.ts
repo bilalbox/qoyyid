@@ -21,3 +21,15 @@ export function uploadFileKey(
 ): string {
 	return `uploads/${sha256}.${extension}`;
 }
+
+/**
+ * For keys built from a client-supplied hash: scoping by user keeps one user
+ * from writing, or starting a job on, another's object.
+ */
+export function userUploadKey(
+	userId: string,
+	sha256: string,
+	extension: string,
+): string {
+	return `uploads/${userId}/${sha256}.${extension}`;
+}

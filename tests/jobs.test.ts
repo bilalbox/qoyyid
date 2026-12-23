@@ -14,6 +14,7 @@ import { stubFetch } from "./helpers/fetch";
 import { MISTRAL } from "./helpers/mistral";
 
 const PDF = "%PDF-1.4 test";
+const HASH = "0123456789abcdef".repeat(4);
 
 function stubSubmission() {
 	let uploads = 0;
@@ -49,6 +50,18 @@ function postPdf(env: Env, headers: HeadersInit) {
 
 function jobs(env: Env) {
 	return selectAll(env, "SELECT * FROM jobs");
+}
+
+function postAudio(env: Env, headers: HeadersInit, sha256: unknown) {
+	return send(env, "/jobs/audio-upload", {
+		method: "POST",
+		headers,
+		body: JSON.stringify({
+			sha256,
+			filename: "lesson.mp3",
+			contentType: "audio/mpeg",
+		}),
+	});
 }
 
 async function uploadKeys(env: Env) {
@@ -239,10 +252,12 @@ describe("job routes", () => {
 		const env = createTestEnv();
 		await seedUser(env);
 		const auth = await seedSession(env, "user-1");
+		// A row from before keys were scoped by user.
 		await seedJob(env, {
+			sha256: HASH,
 			modality: "audio",
 			status: "uploading",
-			file_key: "uploads/abc123.mp3",
+			file_key: `uploads/${HASH}.mp3`,
 			mistral_batch_job_id: null,
 		});
 		await env.DB.prepare(
@@ -253,7 +268,7 @@ describe("job routes", () => {
 			method: "POST",
 			headers: auth,
 			body: JSON.stringify({
-				sha256: "abc123",
+				sha256: HASH,
 				filename: "lesson.mp3",
 				contentType: "audio/mpeg",
 			}),
@@ -263,16 +278,18 @@ describe("job routes", () => {
 		const body = (await res.json()) as Record<string, string>;
 		expect(body).toEqual({
 			job_id: "job-1",
-			sha256: "abc123",
-			uploadUrl: expect.stringContaining("uploads/abc123.mp3"),
+			sha256: HASH,
+			uploadUrl: expect.stringContaining(`uploads/user-1/${HASH}.mp3`),
 			status: "uploading",
 		});
 		expect(
 			await selectAll(
 				env,
-				"SELECT id, updated_at > datetime('now', '-1 minute') AS bumped FROM jobs",
+				"SELECT id, file_key, updated_at > datetime('now', '-1 minute') AS bumped FROM jobs",
 			),
-		).toEqual([{ id: "job-1", bumped: 1 }]);
+		).toEqual([
+			{ id: "job-1", file_key: `uploads/user-1/${HASH}.mp3`, bumped: 1 },
+		]);
 	});
 
 	it("submits once when an audio job is started twice at once", async () => {
@@ -298,6 +315,67 @@ describe("job routes", () => {
 		);
 		expect(await jobs(env)).toEqual([
 			expect.objectContaining({ status: "batch_submitted" }),
+		]);
+	});
+
+	it.each([
+		["malformed", "z".repeat(64)],
+		["uppercase", HASH.toUpperCase()],
+		["short", HASH.slice(1)],
+		["path-like", `../jobs/${HASH}`],
+		["not a string", [HASH]],
+	])("rejects a %s sha256 without creating a job", async (_name, sha256) => {
+		const env = createTestEnv();
+		await seedUser(env);
+		const auth = await seedSession(env, "user-1");
+
+		const res = await postAudio(env, auth, sha256);
+
+		expect(res.status).toBe(400);
+		expect(await res.json()).toEqual({ error: "invalid sha256" });
+		expect(await jobs(env)).toEqual([]);
+	});
+
+	it("gives two users with the same hash different keys", async () => {
+		const env = createTestEnv();
+		const urls: string[] = [];
+		for (const id of ["user-1", "user-2"]) {
+			await seedUser(env, { id });
+			const res = await postAudio(env, await seedSession(env, id), HASH);
+			urls.push(((await res.json()) as { uploadUrl: string }).uploadUrl);
+		}
+
+		expect(
+			await selectAll(env, "SELECT file_key FROM jobs ORDER BY user_id"),
+		).toEqual([
+			{ file_key: `uploads/user-1/${HASH}.mp3` },
+			{ file_key: `uploads/user-2/${HASH}.mp3` },
+		]);
+		expect(urls[0]).toContain(`uploads/user-1/${HASH}.mp3`);
+		expect(urls[1]).toContain(`uploads/user-2/${HASH}.mp3`);
+	});
+
+	it("still serves a finished job stored under an old-format key", async () => {
+		const env = createTestEnv();
+		await seedUser(env);
+		const auth = await seedSession(env, "user-1");
+		await seedJob(env, {
+			sha256: HASH,
+			status: "done",
+			modality: "audio",
+			file_key: `uploads/${HASH}.mp3`,
+		});
+		await env.BUCKET.put("jobs/job-1/output.docx", "docx bytes");
+
+		const res = await send(env, "/jobs/job-1/docx", { headers: auth });
+		const again = await postAudio(env, auth, HASH);
+
+		expect(await res.text()).toBe("docx bytes");
+		expect(await again.json()).toEqual(
+			expect.objectContaining({ job_id: "job-1", deduplicated: true }),
+		);
+		expect(await selectAll(env, "SELECT file_key FROM jobs")).toEqual([
+			{ file_key: `uploads/${HASH}.mp3` },
 		]);
 	});
 });
