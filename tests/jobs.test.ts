@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
 import { sha256Hex } from "../src/r2";
-import type { Env } from "../src/types";
+import type { Env, JobRow } from "../src/types";
+import type { User } from "../src/users";
 import {
 	createTestContext,
 	createTestEnv,
@@ -425,5 +426,215 @@ describe("job routes", () => {
 		expect(await selectAll(env, "SELECT file_key FROM jobs")).toEqual([
 			{ file_key: `uploads/${HASH}.mp3` },
 		]);
+	});
+});
+
+function postPdfNamed(env: Env, headers: HeadersInit, content: string) {
+	const body = new FormData();
+	body.append("file", new File([content], "lesson.pdf"));
+	return send(env, "/jobs", { method: "POST", headers, body });
+}
+
+/** Seeds one job per entry, each with its own id and hash. */
+async function seedJobs(env: Env, ...entries: Partial<JobRow>[]) {
+	for (const [i, entry] of entries.entries()) {
+		await seedJob(env, { id: `seed-${i}`, sha256: `seed-${i}`, ...entry });
+	}
+}
+
+async function setupLimits(user: Partial<User> = {}) {
+	const env = createTestEnv();
+	await seedUser(env, user);
+	const auth = await seedSession(env, "user-1");
+	const requests = stubSubmission();
+	return { env, auth, requests };
+}
+
+/**
+ * Holds each dedup lookup until `count` have arrived, so that parallel creates
+ * reach the limit checks together, as they can against real D1. Without this the
+ * in-memory database lets each request finish before the next one gets there.
+ */
+function alignLookups(env: Env, count: number) {
+	const prepare = env.DB.prepare.bind(env.DB);
+	const { promise: allArrived, resolve } = Promise.withResolvers<void>();
+	let arrived = 0;
+	vi.spyOn(env.DB, "prepare").mockImplementation((sql) => {
+		const statement = prepare(sql);
+		if (!sql.includes("WHERE sha256 = ?")) return statement;
+		const bind = (...args: unknown[]) => {
+			const bound = statement.bind(...args);
+			const first = async () => {
+				if (++arrived === count) resolve();
+				await allArrived;
+				return bound.first();
+			};
+			return { first } as unknown as D1PreparedStatement;
+		};
+		return { bind } as unknown as D1PreparedStatement;
+	});
+}
+
+const AUDIO_UPLOADING: Partial<JobRow> = {
+	modality: "audio",
+	status: "uploading",
+	mistral_batch_job_id: null,
+};
+
+const CAP_REFUSAL = { error: "too many jobs in progress", max_in_progress: 3 };
+
+describe("limits on jobs in progress", () => {
+	it("refuses a fourth job with 429 and stores nothing", async () => {
+		const { env, auth, requests } = await setupLimits();
+		await seedJobs(env, {}, { status: "uploaded" }, { status: "merging" });
+
+		const pdf = await postPdf(env, auth);
+		const audio = await postAudio(env, auth, HASH);
+
+		for (const res of [pdf, audio]) {
+			expect(res.status).toBe(429);
+			expect(await res.json()).toEqual(CAP_REFUSAL);
+		}
+		expect(await jobs(env)).toHaveLength(3);
+		expect(await uploadKeys(env)).toEqual([]);
+		expect(requests).toEqual([]);
+	});
+
+	it("counts both modalities toward the cap", async () => {
+		const { env, auth } = await setupLimits();
+		await seedJobs(env, {}, AUDIO_UPLOADING);
+
+		expect((await postPdf(env, auth)).status).toBe(201);
+		expect((await postAudio(env, auth, HASH)).status).toBe(429);
+	});
+
+	it("lets only one of several parallel creates take the last slot", async () => {
+		const { env, auth } = await setupLimits();
+		await seedJobs(env, {}, {});
+		alignLookups(env, 3);
+
+		const responses = await Promise.all(
+			["%PDF a", "%PDF b", "%PDF c"].map((content) =>
+				postPdfNamed(env, auth, content),
+			),
+		);
+
+		expect(responses.map((r) => r.status).sort()).toEqual([201, 429, 429]);
+		expect(await jobs(env)).toHaveLength(3);
+		expect(await uploadKeys(env)).toHaveLength(1);
+	});
+
+	it.each([
+		[
+			"pdf",
+			{ quota_pages_limit: 5, quota_pages_used: 4 },
+			{},
+			{ error: "quota exceeded", quota_pages_limit: 5 },
+		],
+		[
+			"audio",
+			{ quota_minutes_limit: 5, quota_minutes_used: 4 },
+			AUDIO_UPLOADING,
+			{ error: "quota exceeded", quota_minutes_limit: 5 },
+		],
+	])(
+		"holds the last %s unit for the job in progress",
+		async (modality, quota, job, body) => {
+			const { env, auth } = await setupLimits(quota);
+			await seedJobs(env, job);
+
+			const res =
+				modality === "pdf"
+					? await postPdf(env, auth)
+					: await postAudio(env, auth, HASH);
+
+			expect(res.status).toBe(402);
+			expect(await res.json()).toEqual(body);
+			expect(await jobs(env)).toHaveLength(1);
+			expect(await uploadKeys(env)).toEqual([]);
+		},
+	);
+
+	it("does not hold page quota for an audio job in progress", async () => {
+		const { env, auth } = await setupLimits({
+			quota_pages_limit: 5,
+			quota_pages_used: 4,
+		});
+		await seedJobs(env, AUDIO_UPLOADING);
+
+		expect((await postPdf(env, auth)).status).toBe(201);
+	});
+
+	it("frees the slot and the quota of finished and failed jobs", async () => {
+		const { env, auth } = await setupLimits({ quota_pages_limit: 1 });
+		await seedJobs(
+			env,
+			{ status: "done" },
+			{ status: "done" },
+			{ status: "failed" },
+			{ status: "failed" },
+		);
+
+		expect((await postPdf(env, auth)).status).toBe(201);
+	});
+
+	it("ignores another user's jobs", async () => {
+		const { env, auth } = await setupLimits({ quota_pages_limit: 1 });
+		await seedUser(env, { id: "user-2" });
+		await seedJobs(
+			env,
+			{ user_id: "user-2" },
+			{ user_id: "user-2" },
+			{ user_id: "user-2" },
+		);
+
+		expect((await postPdf(env, auth)).status).toBe(201);
+	});
+
+	it("still returns a dedup hit and resumes an audio upload at the cap", async () => {
+		const { env, auth } = await setupLimits({
+			quota_pages_limit: 0,
+			quota_minutes_limit: 0,
+		});
+		const pdfHash = await sha256Hex(new TextEncoder().encode(PDF).buffer);
+		await seedJobs(
+			env,
+			{ sha256: pdfHash },
+			{ ...AUDIO_UPLOADING, sha256: HASH },
+			{},
+		);
+
+		const pdf = await postPdf(env, auth);
+		const audio = await postAudio(env, auth, HASH);
+
+		expect(pdf.status).toBe(200);
+		expect(await pdf.json()).toEqual(
+			expect.objectContaining({ job_id: "seed-0", deduplicated: true }),
+		);
+		expect(audio.status).toBe(200);
+		expect(await audio.json()).toEqual(
+			expect.objectContaining({
+				job_id: "seed-1",
+				uploadUrl: expect.stringContaining(`uploads/user-1/${HASH}.mp3`),
+			}),
+		);
+		expect(await jobs(env)).toHaveLength(3);
+	});
+
+	it("fails the job, freeing its slot, when the upload cannot be stored", async () => {
+		const { env, auth, requests } = await setupLimits();
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		vi.spyOn(env.BUCKET, "put").mockRejectedValueOnce(new Error("R2 is down"));
+
+		const res = await postPdf(env, auth);
+
+		expect(res.status).toBe(500);
+		expect(await jobs(env)).toEqual([
+			expect.objectContaining({
+				status: "failed",
+				error: "could not store the uploaded file",
+			}),
+		]);
+		expect(requests).toEqual([]);
 	});
 });

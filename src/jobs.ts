@@ -31,13 +31,93 @@ async function findExistingJob(
 		.first<{ id: string; status: string }>();
 }
 
-// Quota is only checked once we know this isn't a free dedup hit — a user
-// whose quota is exhausted can still re-fetch a document they already paid for.
-function quotaExceeded(user: User, modality: "pdf" | "audio"): boolean {
-	if (modality === "audio") {
-		return user.quota_minutes_used >= user.quota_minutes_limit;
+const MAX_JOBS_IN_PROGRESS = 3;
+
+// Both sit inside the guarded insert, where `users` is the row being checked.
+const IN_PROGRESS =
+	"jobs.user_id = users.id AND jobs.status NOT IN ('done', 'failed')";
+const QUOTA_COLUMNS = {
+	pdf: { used: "quota_pages_used", limit: "quota_pages_limit" },
+	audio: { used: "quota_minutes_used", limit: "quota_minutes_limit" },
+} as const;
+
+interface NewJob {
+	id: string;
+	sha256: string;
+	fileKey: string;
+	status: "uploaded" | "uploading";
+	title: string;
+	modality: "pdf" | "audio";
+}
+
+/**
+ * Inserts the job if the user is under both the cap on jobs in progress and the
+ * quota, where each job in progress counts as at least one page or minute, its
+ * real size being unknown until Mistral reports it. Returns null once inserted,
+ * otherwise the refusal. Only call this once the upload is known not to be a
+ * free dedup hit — a user whose quota is exhausted can still re-fetch a document
+ * they already paid for.
+ */
+async function insertJobWithinLimits(
+	env: Env,
+	user: User,
+	job: NewJob,
+): Promise<Response | null> {
+	const { used, limit } = QUOTA_COLUMNS[job.modality];
+	// One statement, so that parallel requests cannot all pass the checks.
+	const inserted = await env.DB.prepare(
+		`INSERT INTO jobs (id, user_id, sha256, file_key, status, title, modality, source_units)
+     SELECT ?, users.id, ?, ?, ?, ?, ?, 0 FROM users
+     WHERE users.id = ?
+       AND (SELECT COUNT(*) FROM jobs WHERE ${IN_PROGRESS}) < ?
+       AND users.${used} + (SELECT COUNT(*) FROM jobs WHERE ${IN_PROGRESS} AND jobs.modality = ?) < users.${limit}`,
+	)
+		.bind(
+			job.id,
+			job.sha256,
+			job.fileKey,
+			job.status,
+			job.title,
+			job.modality,
+			user.id,
+			MAX_JOBS_IN_PROGRESS,
+			job.modality,
+		)
+		.run();
+	if (inserted.meta.changes === 1) return null;
+
+	const running = await env.DB.prepare(
+		"SELECT COUNT(*) AS count FROM jobs WHERE user_id = ? AND status NOT IN ('done', 'failed')",
+	)
+		.bind(user.id)
+		.first<{ count: number }>();
+	if ((running?.count ?? 0) >= MAX_JOBS_IN_PROGRESS) {
+		return json(
+			{
+				error: "too many jobs in progress",
+				max_in_progress: MAX_JOBS_IN_PROGRESS,
+			},
+			429,
+		);
 	}
-	return user.quota_pages_used >= user.quota_pages_limit;
+	return json({ error: "quota exceeded", [limit]: user[limit] }, 402);
+}
+
+// The job row already exists, so a failed write must not leave it holding a slot.
+async function storePdf(
+	env: Env,
+	jobId: string,
+	fileKey: string,
+	bytes: ArrayBuffer,
+): Promise<void> {
+	try {
+		await env.BUCKET.put(fileKey, bytes, {
+			httpMetadata: { contentType: "application/pdf" },
+		});
+	} catch (e) {
+		await markJobFailed(env, jobId, "could not store the uploaded file");
+		throw e;
+	}
 }
 
 export async function handleCreateJob(
@@ -79,24 +159,18 @@ export async function handleCreateJob(
 		);
 	}
 
-	if (quotaExceeded(user, "pdf")) {
-		return json(
-			{ error: "quota exceeded", quota_pages_limit: user.quota_pages_limit },
-			402,
-		);
-	}
-
-	await env.BUCKET.put(fileKey, bytes, {
-		httpMetadata: { contentType: "application/pdf" },
-	});
-
 	const jobId = newJobId();
-	const title = titleFromFilename(fileField.name || sha256.slice(0, 12));
-	await env.DB.prepare(
-		`INSERT INTO jobs (id, user_id, sha256, file_key, status, title, modality, source_units) VALUES (?, ?, ?, ?, 'uploaded', ?, 'pdf', 0)`,
-	)
-		.bind(jobId, user.id, sha256, fileKey, title)
-		.run();
+	const refusal = await insertJobWithinLimits(env, user, {
+		id: jobId,
+		sha256,
+		fileKey,
+		status: "uploaded",
+		title: titleFromFilename(fileField.name || sha256.slice(0, 12)),
+		modality: "pdf",
+	});
+	if (refusal) return refusal;
+
+	await storePdf(env, jobId, fileKey, bytes);
 
 	ctx.waitUntil(
 		submitOrFail(
@@ -340,23 +414,16 @@ export async function handleCreateAudioUpload(
 		);
 	}
 
-	if (quotaExceeded(user, "audio")) {
-		return json(
-			{
-				error: "quota exceeded",
-				quota_minutes_limit: user.quota_minutes_limit,
-			},
-			402,
-		);
-	}
-
 	const jobId = newJobId();
-	const title = titleFromFilename(filename);
-	await env.DB.prepare(
-		`INSERT INTO jobs (id, user_id, sha256, file_key, status, title, modality, source_units) VALUES (?, ?, ?, ?, 'uploading', ?, 'audio', 0)`,
-	)
-		.bind(jobId, user.id, sha256, fileKey, title)
-		.run();
+	const refusal = await insertJobWithinLimits(env, user, {
+		id: jobId,
+		sha256,
+		fileKey,
+		status: "uploading",
+		title: titleFromFilename(filename),
+		modality: "audio",
+	});
+	if (refusal) return refusal;
 
 	const uploadUrl = await generatePresignedPutUrl(env, fileKey, contentType);
 	return json({ job_id: jobId, sha256, uploadUrl, status: "uploading" }, 201);
