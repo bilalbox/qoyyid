@@ -1,11 +1,10 @@
 import { Hono } from "hono";
 import { documentToDocxBuffer } from "./docx-export";
 import { jobKeys, json } from "./http";
-import { buildDocumentAndDocx, type JobForBuild } from "./merge";
+import { type JobForBuild, rebuildJob } from "./merge";
 import type { MistralBatchResultLine } from "./mistral";
-import { exists, getJson, putBytes, putJson } from "./r2";
+import { exists, getJson, putBytes } from "./r2";
 import type { Document, Env } from "./types";
-import { chargeStatements } from "./usage";
 import type { Session, User } from "./users";
 
 type Variables = { user: User; session: Session };
@@ -232,9 +231,8 @@ admin.post("/admin/api/jobs/:id/reproduce-document", async (c) => {
 			409,
 		);
 
-	let build: Awaited<ReturnType<typeof buildDocumentAndDocx>>;
 	try {
-		build = await buildDocumentAndDocx(row, jobId, resultLine);
+		await rebuildJob(c.env, row, jobId, resultLine);
 	} catch (e) {
 		return json(
 			{
@@ -243,21 +241,6 @@ admin.post("/admin/api/jobs/:id/reproduce-document", async (c) => {
 			500,
 		);
 	}
-
-	await putJson(c.env.BUCKET, keys.document, build.doc);
-	await putBytes(
-		c.env.BUCKET,
-		keys.docx,
-		build.docx,
-		"application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-	);
-
-	await c.env.DB.batch([
-		c.env.DB.prepare(
-			`UPDATE jobs SET status = 'done', error = NULL, mistral_units_processed = ?, updated_at = datetime('now') WHERE id = ?`,
-		).bind(build.unitsProcessed, jobId),
-		...chargeStatements(c.env.DB, jobId, row.modality, build.unitsProcessed),
-	]);
 
 	return json({ success: true });
 });

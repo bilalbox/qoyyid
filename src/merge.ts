@@ -98,6 +98,38 @@ export async function buildDocumentAndDocx(
 }
 
 /**
+ * Rebuilds a job's artifacts from its stored Mistral response and marks it
+ * done, charging it only if it never was.
+ */
+export async function rebuildJob(
+	env: Env,
+	job: JobForBuild,
+	jobId: string,
+	resultLine: MistralBatchResultLine,
+): Promise<void> {
+	const { doc, docx, unitsProcessed } = await buildDocumentAndDocx(
+		job,
+		jobId,
+		resultLine,
+	);
+	const keys = jobKeys(jobId);
+	await putJson(env.BUCKET, keys.document, doc);
+	await putBytes(
+		env.BUCKET,
+		keys.docx,
+		docx,
+		"application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+	);
+
+	await env.DB.batch([
+		env.DB.prepare(
+			`UPDATE jobs SET status = 'done', error = NULL, mistral_units_processed = ?, updated_at = datetime('now') WHERE id = ?`,
+		).bind(unitsProcessed, jobId),
+		...chargeStatements(env.DB, jobId, job.modality, unitsProcessed),
+	]);
+}
+
+/**
  * A batch job can report status SUCCESS while still having no output_file —
  * Mistral routes a per-request failure (e.g. an upstream timeout) to
  * error_file instead. Builds the most specific message it can: the actual
@@ -204,25 +236,7 @@ export async function finalizeJob(
 		const keys = jobKeys(jobId);
 		await putJson(env.BUCKET, keys.mistralResponse, resultLine);
 
-		const { doc, docx, unitsProcessed } = await buildDocumentAndDocx(
-			row,
-			jobId,
-			resultLine,
-		);
-		await putJson(env.BUCKET, keys.document, doc);
-		await putBytes(
-			env.BUCKET,
-			keys.docx,
-			docx,
-			"application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-		);
-
-		await env.DB.batch([
-			env.DB.prepare(
-				`UPDATE jobs SET status = 'done', error = NULL, mistral_units_processed = ?, updated_at = datetime('now') WHERE id = ?`,
-			).bind(unitsProcessed, jobId),
-			...chargeStatements(env.DB, jobId, row.modality, unitsProcessed),
-		]);
+		await rebuildJob(env, row, jobId, resultLine);
 
 		await notifyUser(env, row.user_id, {
 			title: "المستند جاهز",

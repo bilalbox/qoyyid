@@ -8,10 +8,12 @@ import { json } from "./http";
 import {
 	handleCreateAudioUpload,
 	handleCreatePdfUpload,
+	handleDeleteJob,
 	handleGetDocument,
 	handleGetDocx,
 	handleGetJob,
 	handleListJobs,
+	handleRetryJob,
 	handleStartJob,
 } from "./jobs";
 import type { Env } from "./types";
@@ -163,6 +165,12 @@ app.get("/jobs/:id", (c) => {
 	if (isPageLoad(c)) return c.env.ASSETS.fetch(c.req.raw);
 	return handleGetJob(c.env, c.get("user"), c.req.param("id"));
 });
+app.post("/jobs/:id/retry", (c) =>
+	handleRetryJob(c.env, c.executionCtx, c.get("user"), c.req.param("id")),
+);
+app.delete("/jobs/:id", (c) =>
+	handleDeleteJob(c.env, c.get("user"), c.req.param("id")),
+);
 app.get("/jobs/:id/docx", (c) =>
 	handleGetDocx(c.env, c.get("user"), c.req.param("id")),
 );

@@ -15,6 +15,9 @@ const messages: Record<string, string> = {
 	"job not found": "الطلب غير موجود.",
 	"upload not found — PUT to the presigned URL before starting the job":
 		"لم يكتمل رفع الملف. حاول مرة أخرى.",
+	"source file missing": "الملف الأصلي لم يعد محفوظاً. ارفعه من جديد.",
+	"rebuild failed": "تعذّرت إعادة المحاولة. تواصل مع المسؤول.",
+	"job in progress": "لا يمكن حذف طلب قيد المعالجة.",
 	"invalid quota": "قيمة الحصة غير صالحة.",
 	"user not found": "المستخدم غير موجود.",
 	"email required": "البريد الإلكتروني مطلوب.",

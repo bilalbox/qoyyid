@@ -1,6 +1,15 @@
 import { jobKeys, json, MAX_PDF_BYTES, userUploadKey } from "./http";
-import { markJobFailed } from "./merge";
-import { submitBatchAudioJob, submitBatchOcrJob } from "./mistral";
+import {
+	type JobForBuild,
+	MAX_ATTEMPTS,
+	markJobFailed,
+	rebuildJob,
+} from "./merge";
+import {
+	type MistralBatchResultLine,
+	submitBatchAudioJob,
+	submitBatchOcrJob,
+} from "./mistral";
 import { generatePresignedPutUrl } from "./presign";
 import { getJson } from "./r2";
 import type { Env } from "./types";
@@ -37,49 +46,23 @@ const QUOTA_COLUMNS = {
 	audio: { used: "quota_minutes_used", limit: "quota_minutes_limit" },
 } as const;
 
-interface NewJob {
-	id: string;
-	sha256: string;
-	fileKey: string;
-	title: string;
-	modality: "pdf" | "audio";
+/**
+ * True while the user is under both the cap on jobs in progress and the quota,
+ * where each job in progress counts as at least one page or minute, its real
+ * size being unknown until Mistral reports it. Binds: the cap, the modality.
+ */
+function withinLimits(modality: "pdf" | "audio"): string {
+	const { used, limit } = QUOTA_COLUMNS[modality];
+	return `(SELECT COUNT(*) FROM jobs WHERE ${IN_PROGRESS}) < ?
+       AND users.${used} + (SELECT COUNT(*) FROM jobs WHERE ${IN_PROGRESS} AND jobs.modality = ?) < users.${limit}`;
 }
 
-/**
- * Inserts the job if the user is under both the cap on jobs in progress and the
- * quota, where each job in progress counts as at least one page or minute, its
- * real size being unknown until Mistral reports it. Returns null once inserted,
- * otherwise the refusal. Only call this once the upload is known not to be a
- * free dedup hit — a user whose quota is exhausted can still re-fetch a document
- * they already paid for.
- */
-async function insertJobWithinLimits(
+/** Says which of the conditions of withinLimits refused the user. */
+async function limitRefusal(
 	env: Env,
 	user: User,
-	job: NewJob,
-): Promise<Response | null> {
-	const { used, limit } = QUOTA_COLUMNS[job.modality];
-	// One statement, so that parallel requests cannot all pass the checks.
-	const inserted = await env.DB.prepare(
-		`INSERT INTO jobs (id, user_id, sha256, file_key, status, title, modality, source_units)
-     SELECT ?, users.id, ?, ?, 'uploading', ?, ?, 0 FROM users
-     WHERE users.id = ?
-       AND (SELECT COUNT(*) FROM jobs WHERE ${IN_PROGRESS}) < ?
-       AND users.${used} + (SELECT COUNT(*) FROM jobs WHERE ${IN_PROGRESS} AND jobs.modality = ?) < users.${limit}`,
-	)
-		.bind(
-			job.id,
-			job.sha256,
-			job.fileKey,
-			job.title,
-			job.modality,
-			user.id,
-			MAX_JOBS_IN_PROGRESS,
-			job.modality,
-		)
-		.run();
-	if (inserted.meta.changes === 1) return null;
-
+	modality: "pdf" | "audio",
+): Promise<Response> {
 	const running = await env.DB.prepare(
 		"SELECT COUNT(*) AS count FROM jobs WHERE user_id = ? AND status NOT IN ('done', 'failed')",
 	)
@@ -94,7 +77,49 @@ async function insertJobWithinLimits(
 			429,
 		);
 	}
+	const { limit } = QUOTA_COLUMNS[modality];
 	return json({ error: "quota exceeded", [limit]: user[limit] }, 402);
+}
+
+interface NewJob {
+	id: string;
+	sha256: string;
+	fileKey: string;
+	title: string;
+	modality: "pdf" | "audio";
+}
+
+/**
+ * Inserts the job if the user is within limits. Returns null once inserted,
+ * otherwise the refusal. Only call this once the upload is known not to be a
+ * free dedup hit — a user whose quota is exhausted can still re-fetch a document
+ * they already paid for.
+ */
+async function insertJobWithinLimits(
+	env: Env,
+	user: User,
+	job: NewJob,
+): Promise<Response | null> {
+	// One statement, so that parallel requests cannot all pass the checks.
+	const inserted = await env.DB.prepare(
+		`INSERT INTO jobs (id, user_id, sha256, file_key, status, title, modality, source_units)
+     SELECT ?, users.id, ?, ?, 'uploading', ?, ?, 0 FROM users
+     WHERE users.id = ?
+       AND ${withinLimits(job.modality)}`,
+	)
+		.bind(
+			job.id,
+			job.sha256,
+			job.fileKey,
+			job.title,
+			job.modality,
+			user.id,
+			MAX_JOBS_IN_PROGRESS,
+			job.modality,
+		)
+		.run();
+	if (inserted.meta.changes === 1) return null;
+	return limitRefusal(env, user, job.modality);
 }
 
 export interface SubmittableJob {
@@ -441,4 +466,186 @@ export async function handleStartJob(
 	);
 
 	return json({ success: true, status: "uploaded" });
+}
+
+interface OwnJob extends JobForBuild {
+	status: string;
+}
+
+function findOwnJob(
+	env: Env,
+	userId: string,
+	jobId: string,
+): Promise<OwnJob | null> {
+	return env.DB.prepare(
+		"SELECT status, sha256, file_key, title, modality FROM jobs WHERE id = ? AND user_id = ?",
+	)
+		.bind(jobId, userId)
+		.first<OwnJob>();
+}
+
+/** For a conditional write that changed nothing: another request got there. */
+function movedOn(job: OwnJob | null): Response {
+	if (!job) return json({ error: "not found" }, 404);
+	return json({ error: `invalid status: ${job.status}` }, 409);
+}
+
+async function retryFromResponse(
+	env: Env,
+	user: User,
+	jobId: string,
+	job: OwnJob,
+	resultLine: MistralBatchResultLine,
+): Promise<Response> {
+	// With no attempts left, the cron sweep returns a rebuild that was cut off
+	// to 'failed' instead of polling Mistral for it.
+	const claimed = await env.DB.prepare(
+		"UPDATE jobs SET status = 'merging', merge_attempts = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ? AND status = 'failed'",
+	)
+		.bind(MAX_ATTEMPTS, jobId, user.id)
+		.run();
+	if (claimed.meta.changes !== 1) {
+		return movedOn(await findOwnJob(env, user.id, jobId));
+	}
+
+	try {
+		await rebuildJob(env, job, jobId, resultLine);
+	} catch (e) {
+		console.error(`rebuild failed for job ${jobId}`, e);
+		// The earlier error is kept: it is why the job failed.
+		await env.DB.prepare(
+			"UPDATE jobs SET status = 'failed', updated_at = datetime('now') WHERE id = ? AND status = 'merging'",
+		)
+			.bind(jobId)
+			.run();
+		return json({ error: "rebuild failed" }, 500);
+	}
+	return json({ success: true, status: "done" });
+}
+
+/** Why the stored upload cannot be sent to Mistral, if it cannot. */
+async function findSourceFault(
+	env: Env,
+	{ file_key, modality }: OwnJob,
+): Promise<{ error: string; status: 409 | 413 | 415 } | null> {
+	const object = await env.BUCKET.head(file_key);
+	if (!object) return { error: "source file missing", status: 409 };
+	// A job that expired before it was started was never checked.
+	return modality === "pdf" ? findPdfFault(env, file_key, object.size) : null;
+}
+
+async function retrySubmission(
+	env: Env,
+	ctx: { waitUntil(promise: Promise<unknown>): void },
+	user: User,
+	jobId: string,
+	job: OwnJob,
+): Promise<Response> {
+	const { file_key, modality } = job;
+	const fault = await findSourceFault(env, job);
+	if (fault) {
+		// A delete may have just taken the upload, along with the job.
+		const current = await findOwnJob(env, user.id, jobId);
+		return current
+			? json({ error: fault.error }, fault.status)
+			: movedOn(current);
+	}
+
+	// One statement, as at creation. The job does not count as in progress
+	// until this claims it.
+	const claimed = await env.DB.prepare(
+		`UPDATE jobs SET status = 'uploaded', error = NULL, mistral_batch_job_id = NULL,
+       mistral_file_id = NULL, submit_attempts = 0, merge_attempts = 0, updated_at = datetime('now')
+     WHERE id = ? AND user_id = ? AND status = 'failed'
+       AND EXISTS (SELECT 1 FROM users WHERE users.id = jobs.user_id
+       AND ${withinLimits(modality)})`,
+	)
+		.bind(jobId, user.id, MAX_JOBS_IN_PROGRESS, modality)
+		.run();
+	if (claimed.meta.changes !== 1) {
+		const current = await findOwnJob(env, user.id, jobId);
+		return current?.status === "failed"
+			? limitRefusal(env, user, modality)
+			: movedOn(current);
+	}
+
+	ctx.waitUntil(
+		submitOrFail(env, {
+			id: jobId,
+			modality,
+			file_key,
+			mistral_file_id: null,
+		}),
+	);
+	return json({ success: true, status: "uploaded" });
+}
+
+/**
+ * Tries a failed job again: from its stored Mistral response when there is one,
+ * otherwise by sending the stored upload to Mistral once more.
+ */
+export async function handleRetryJob(
+	env: Env,
+	ctx: { waitUntil(promise: Promise<unknown>): void },
+	user: User,
+	jobId: string,
+): Promise<Response> {
+	const job = await findOwnJob(env, user.id, jobId);
+	if (job?.status !== "failed") return movedOn(job);
+
+	const resultLine = await getJson<MistralBatchResultLine>(
+		env.BUCKET,
+		jobKeys(jobId).mistralResponse,
+	);
+	return resultLine
+		? retryFromResponse(env, user, jobId, job, resultLine)
+		: retrySubmission(env, ctx, user, jobId, job);
+}
+
+/** Only called once the job's row is gone, so a failure here just leaves litter. */
+async function deleteArtifacts(
+	env: Env,
+	jobId: string,
+	fileKey: string,
+): Promise<void> {
+	try {
+		// Older uploads are keyed by hash alone and shared between users.
+		const shared = await env.DB.prepare(
+			"SELECT 1 FROM jobs WHERE file_key = ? LIMIT 1",
+		)
+			.bind(fileKey)
+			.first();
+		const keys: string[] = Object.values(jobKeys(jobId));
+		if (!shared) keys.push(fileKey);
+		await env.BUCKET.delete(keys);
+	} catch (e) {
+		console.error(`could not delete the files of job ${jobId}`, e);
+	}
+}
+
+/** Removes a finished job. What it cost stays in the ledger and the quota. */
+export async function handleDeleteJob(
+	env: Env,
+	user: User,
+	jobId: string,
+): Promise<Response> {
+	const job = await findOwnJob(env, user.id, jobId);
+	if (!job) return json({ error: "not found" }, 404);
+
+	// Both repeat the check, so that a job a retry has just claimed is left whole.
+	const deletable = "id = ? AND user_id = ? AND status IN ('done', 'failed')";
+	const [, deleted] = await env.DB.batch([
+		env.DB.prepare(
+			`UPDATE usage_events SET job_id = NULL WHERE job_id IN (SELECT id FROM jobs WHERE ${deletable})`,
+		).bind(jobId, user.id),
+		env.DB.prepare(`DELETE FROM jobs WHERE ${deletable}`).bind(jobId, user.id),
+	]);
+	if (deleted?.meta.changes !== 1) {
+		return (await findOwnJob(env, user.id, jobId))
+			? json({ error: "job in progress" }, 409)
+			: json({ error: "not found" }, 404);
+	}
+
+	await deleteArtifacts(env, jobId, job.file_key);
+	return json({ success: true });
 }

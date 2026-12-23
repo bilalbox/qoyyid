@@ -55,6 +55,14 @@ export async function getJob(id: string): Promise<Job> {
 	return res.json() as Promise<Job>;
 }
 
+export async function retryJob(id: string): Promise<void> {
+	await throwOnError(await apiFetch(`/jobs/${id}/retry`, { method: "POST" }));
+}
+
+export async function deleteJob(id: string): Promise<void> {
+	await throwOnError(await apiFetch(`/jobs/${id}`, { method: "DELETE" }));
+}
+
 export async function throwOnError(res: Response): Promise<void> {
 	if (res.ok) return;
 	const body = (await res.json().catch(() => ({}))) as { error?: string };

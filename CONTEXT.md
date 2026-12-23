@@ -18,6 +18,12 @@ Qoyyid's own schema (`src/types.ts`) — pages of typed blocks (heading/body/foo
 Re-running a deterministic processing step against an already-stored artifact, without contacting Mistral again. Two independent actions: **reproduce document.json** (re-map from the stored Mistral response, then cascade into a docx rebuild) and **reproduce docx** (re-run only `documentToDocxBuffer` against the current stored document.json). Always overwrites the existing artifact in place — the Mistral response is the permanent source of truth, so nothing is lost by overwriting; see [ADR 0001](./docs/adr/0001-reproduce-overwrites-in-place.md).
 _Avoid_: reprocess, regenerate, retry (retry implies re-contacting Mistral, which this never does)
 
+**Retry** (Arabic UI: **إعادة المحاولة**):
+The owner's action on a failed job. It contacts Mistral again with the stored upload. The exception is a job whose Mistral response is already stored: retrying it only reproduces, at no further Mistral cost.
+
+**Delete** (Arabic UI: **حذف**):
+The owner's permanent removal of a finished or failed job and its artifacts. The usage ledger and quota keep what the job cost, and a source upload that another job refers to is kept.
+
 ## UI Guidelines
 
 The entire user-facing UI is hardcoded to Arabic and RTL (`dir="rtl" lang="ar"`). No English fallback or i18n logic is used. See the `ux-writing-arabic` guidelines for tone and formatting rules (direct verbs, concise, courteous).
