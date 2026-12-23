@@ -4,7 +4,9 @@ Date: 2026-07-02
 
 ## Status
 
-Accepted
+Deprecated (2026-12-24)
+
+The native app was dropped before it was built. All new features go in the web app. [ADR 0002](./0002-exclude-youtube-from-edge.md) remains in force.
 
 ## Context
 

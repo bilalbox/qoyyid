@@ -1,5 +1,7 @@
 # Native app (Android + Windows via Tauri) — design notes
 
+> **Deprecated (2026-12-24):** the native app was dropped before it was built. All new features go in the web app. See [ADR 0003](../adr/0003-youtube-via-native-client.md).
+
 Captured from a design interview on 2026-07-02. See also [ADR 0003](../adr/0003-youtube-via-native-client.md) for the YouTube-specific architectural decision.
 
 ## Motivation
